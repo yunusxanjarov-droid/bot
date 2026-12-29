@@ -20,6 +20,7 @@ CREATE TABLE IF NOT EXISTS contests(id INTEGER PRIMARY KEY, kind TEXT, chat INTE
 CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, contest INTEGER, user INTEGER, name TEXT,
   link TEXT, bonus INTEGER DEFAULT 0, UNIQUE(contest, user));
 CREATE TABLE IF NOT EXISTS votes(contest INTEGER, voter INTEGER, player INTEGER, UNIQUE(contest, voter));
+CREATE TABLE IF NOT EXISTS comment_votes(contest INTEGER, voter INTEGER, player INTEGER, UNIQUE(contest, voter));
 CREATE TABLE IF NOT EXISTS verified(user INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sponsors(chat INTEGER, sponsor INTEGER, username TEXT, UNIQUE(chat, sponsor));
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, ref INTEGER);
@@ -59,10 +60,14 @@ MAX_PLAYERS = 50
 OWNER = "@Xanjarovvv707"
 ADMINS = "@Xanjarovvv707, @Crypto_saIIer"
 
-# Ball tizimi
+# Ball va cheklovlar
 REACTION_PTS = 1
-STAR_PTS = 5
 COMMENT_PTS = 3
+STAR_PTS = 5
+
+MAX_REACTIONS = 300
+MAX_COMMENTS = 300
+# Stars — VIP (cheklovsiz)
 
 MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
@@ -127,7 +132,9 @@ EMPTY = {"nft": "📂 Sizda faol NFT battle yo'q.\n\n💎 «NFT battle yaratish�
 HELP = ("ℹ️ <b>Yordam</b>\n\n"
         "1️⃣ Botni kanalingizga admin qiling (post yozish, tahrirlash huquqi bilan).\n"
         "2️⃣ Menyudan kerakli bo'limni tanlang:\n"
-        "💎 NFT battle — Reaksiya (3 ball), Stars (5 ball), Komment (2 ball).\n"
+        f"💎 NFT battle — Reaksiya ({REACTION_PTS} ball, limit {MAX_REACTIONS}), "
+        f"Komment ({COMMENT_PTS} ball, limit {MAX_COMMENTS}), "
+        f"Stars ({STAR_PTS} ball, VIP cheklovsiz).\n"
         "🙋 Battle — «Qatnashish» va tugmali ovoz berish.\n"
         "➕ Konkurs — tasodifiy g'olib.\n"
         "3️⃣ ⚙️ Sozlamalar — majburiy kanallar.\n\n"
@@ -141,8 +148,10 @@ def count(sql, *args):
 
 def player_score_expr():
     return (
-        f"p.bonus + (p.reactions * {REACTION_PTS}) + (p.stars * {STAR_PTS}) "
-        f"+ (p.comments * {COMMENT_PTS}) + (SELECT COUNT(*) FROM votes v WHERE v.player=p.id)"
+        f"p.bonus + (MIN(p.reactions, {MAX_REACTIONS}) * {REACTION_PTS}) "
+        f"+ (p.stars * {STAR_PTS}) "
+        f"+ (MIN(p.comments, {MAX_COMMENTS}) * {COMMENT_PTS}) "
+        f"+ (SELECT COUNT(*) FROM votes v WHERE v.player=p.id)"
     )
 
 
@@ -183,15 +192,17 @@ def when(ts):
 
 def participant_card_text(p):
     uname = f" (@{p['username']})" if p["username"] else ""
-    r_pts = p["reactions"] * REACTION_PTS
+    r_cnt = min(p["reactions"], MAX_REACTIONS)
+    c_cnt = min(p["comments"], MAX_COMMENTS)
+    r_pts = r_cnt * REACTION_PTS
     s_pts = p["stars"] * STAR_PTS
-    c_pts = p["comments"] * COMMENT_PTS
+    c_pts = c_cnt * COMMENT_PTS
     total = p["bonus"] + r_pts + s_pts + c_pts
     return (
         f"👤 Ishtirokchi: {html.escape(p['name'])}{html.escape(uname)} ({p['attempt']}-marta)\n\n"
-        f"👍 Reaksiyalar: {p['reactions']} ({r_pts} ball)\n"
-        f"⭐ Stars: {p['stars']} ({s_pts} ball)\n"
-        f"💬 Kommentlar: {p['comments']} ({c_pts} ball)\n\n"
+        f"👍 Reaksiyalar: {r_cnt}/{MAX_REACTIONS} ({r_pts} ball)\n"
+        f"💬 Kommentlar: {c_cnt}/{MAX_COMMENTS} ({c_pts} ball)\n"
+        f"⭐ Stars (VIP): {p['stars']} ({s_pts} ball)\n\n"
         f"📊 Jami: <b>{total} ball</b>"
     )
 
@@ -316,9 +327,9 @@ async def deep_link(m, action, cid):
     states[m.from_user.id] = ("ball", cid)
     await results(m, c)
     await m.answer("Yozing: o'rin tur soni\n"
-                   "Masalan: 1 s 2 (1-o'ringa 2 ta stars = +10 ball)\n"
-                   "yoki: 1 r 3 (3 ta reaksiya = +9 ball)\n"
-                   "yoki: 1 k 5 (5 ta komment = +10 ball)\n"
+                   f"Masalan: 1 s 2 (2 ta stars = +{2 * STAR_PTS} ball, cheklovsiz)\n"
+                   f"yoki: 1 r 3 (3 ta reaksiya = +{3 * REACTION_PTS} ball, limit {MAX_REACTIONS})\n"
+                   f"yoki: 1 k 5 (5 ta komment = +{5 * COMMENT_PTS} ball, limit {MAX_COMMENTS})\n"
                    "Yoki oddiy: 1 10 (+10 bonus ball)")
 
 
@@ -479,7 +490,9 @@ async def join(m: Message, cid):
     await m.answer(
         "✅ Tabriklaymiz, siz konkursga qo'shildingiz!\n"
         "Kanalda sizning shaxsiy ovoz yig'ish postingiz chiqdi.\n"
-        f"👍 Reaksiya: {REACTION_PTS} ball | ⭐ Stars: {STAR_PTS} ball | 💬 Komment: {COMMENT_PTS} ball"
+        f"👍 Reaksiya: {REACTION_PTS} ball (limit {MAX_REACTIONS})\n"
+        f"💬 Komment: {COMMENT_PTS} ball (limit {MAX_COMMENTS})\n"
+        f"⭐ Stars (VIP): {STAR_PTS} ball (cheklovsiz)"
     )
 
 
@@ -509,10 +522,10 @@ async def check_captcha(cq: CallbackQuery):
     await captcha(cq.message.model_copy(update={"from_user": cq.from_user}).as_(cq.bot))
 
 
-# Kanalda postga reaksiya qo'yilganda avtomatik ball
+# Kanalda postga reaksiya qo'yilganda avtomatik ball (limit: MAX_REACTIONS = 300)
 @dp.message_reaction()
 async def on_reaction(event: MessageReactionUpdated):
-    p = one("SELECT p.id, p.contest FROM players p JOIN contests c ON c.id=p.contest "
+    p = one("SELECT p.id, p.contest, p.reactions FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1",
             event.chat.id, event.message_id)
     if not p:
@@ -522,23 +535,36 @@ async def on_reaction(event: MessageReactionUpdated):
     diff = new_c - old_c
     if diff == 0:
         return
-    q("UPDATE players SET reactions=MAX(0, reactions+?) WHERE id=?", diff, p["id"])
+    new_val = max(0, min(MAX_REACTIONS, p["reactions"] + diff))
+    if new_val == p["reactions"]:
+        return
+    q("UPDATE players SET reactions=? WHERE id=?", new_val, p["id"])
     await later_player(event.bot, p["id"])
     await later(event.bot, p["contest"])
 
 
-# Kanalga ulangan komment guruhida izoh yozilganda avtomatik +2 ball
+# Kanalga ulangan komment guruhida izoh yozilganda avtomatik +3 ball
+# Qat'iy cheklov: bitta odam butun konkursda faqat 1 marta va faqat 1 ta ishtirokchiga komment yoza oladi!
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.reply_to_message)
 async def on_comment(m: Message):
+    if not m.from_user:
+        return
     rep = m.reply_to_message
     if not rep or not rep.forward_from_chat or not rep.forward_from_message_id:
         return
-    p = one("SELECT p.id, p.contest FROM players p JOIN contests c ON c.id=p.contest "
+    p = one("SELECT p.id, p.contest, p.comments FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1",
             rep.forward_from_chat.id, rep.forward_from_message_id)
     if not p:
         return
-    q("UPDATE players SET comments=comments+1 WHERE id=?", p["id"])
+    if p["comments"] >= MAX_COMMENTS:
+        return
+    try:
+        q("INSERT INTO comment_votes(contest,voter,player) VALUES(?,?,?)",
+          p["contest"], m.from_user.id, p["id"])
+    except sqlite3.IntegrityError:
+        return
+    q("UPDATE players SET comments=MIN(?, comments+1) WHERE id=?", MAX_COMMENTS, p["id"])
     await later_player(m.bot, p["id"])
     await later(m.bot, p["contest"])
 
@@ -553,16 +579,24 @@ async def card_buttons(cq: CallbackQuery):
     if not c:
         return await cq.answer("Battle tugagan.", show_alert=True)
     if await is_admin(cq.bot, c["chat"], cq.from_user.id):
-        col = {"rbtn": "reactions", "sbtn": "stars", "cbtn": "comments"}[kind]
-        q(f"UPDATE players SET {col}={col}+1 WHERE id=?", pid)
+        if kind == "rbtn":
+            if p["reactions"] >= MAX_REACTIONS:
+                return await cq.answer(f"Reaksiya limiti to'ldi ({MAX_REACTIONS}).", show_alert=True)
+            q("UPDATE players SET reactions=MIN(?, reactions+1) WHERE id=?", MAX_REACTIONS, pid)
+        elif kind == "cbtn":
+            if p["comments"] >= MAX_COMMENTS:
+                return await cq.answer(f"Komment limiti to'ldi ({MAX_COMMENTS}).", show_alert=True)
+            q("UPDATE players SET comments=MIN(?, comments+1) WHERE id=?", MAX_COMMENTS, pid)
+        else:
+            q("UPDATE players SET stars=stars+1 WHERE id=?", pid)
         await cq.answer("Qo'shildi ✅ (admin)")
         await later_player(cq.bot, pid)
         await later(cq.bot, c["id"])
     else:
         tips = {
-            "rbtn": f"Postga 👍 reaksiya bosing (+{REACTION_PTS} ball avtomatik)!",
-            "sbtn": f"Stars yuboring (+{STAR_PTS} ball admin tasdiqlaydi)!",
-            "cbtn": f"Post ostida komment qoldiring (+{COMMENT_PTS} ball avtomatik)!",
+            "rbtn": f"Postga 👍 reaksiya bosing (+{REACTION_PTS} ball, limit {MAX_REACTIONS})!",
+            "sbtn": f"Stars yuboring (+{STAR_PTS} ball, VIP cheklovsiz)!",
+            "cbtn": f"Post ostida 1 marta komment qoldiring (+{COMMENT_PTS} ball, limit {MAX_COMMENTS})!",
         }
         await cq.answer(tips[kind], show_alert=True)
 
@@ -595,7 +629,7 @@ async def manage(m: Message, command: CommandObject):
             name = p["name"].replace(";", " ").replace("\n", " ")
             if name.startswith(("=", "+", "-", "@")):
                 name = "'" + name
-            rows.append(f"{i};{name};{p['user']};{p['reactions']};{p['stars']};{p['comments']};{p['score']}")
+            rows.append(f"{i};{name};{p['user']};{min(p['reactions'], MAX_REACTIONS)};{p['stars']};{min(p['comments'], MAX_COMMENTS)};{p['score']}")
         data = "\n".join(rows).encode("utf-8-sig")
         return await m.answer_document(BufferedInputFile(data, f"konkurs_{c['id']}.csv"))
     if cmd == "ochir":
@@ -603,6 +637,7 @@ async def manage(m: Message, command: CommandObject):
             return await m.answer("Faol konkurs uchun: /ochir raqam o'rin")
         pid = ps[int(args[1]) - 1]["id"]
         q("DELETE FROM votes WHERE player=?", pid)
+        q("DELETE FROM comment_votes WHERE player=?", pid)
         q("DELETE FROM players WHERE id=?", pid)
         await refresh(m.bot, c["id"])
         return await m.answer("Ishtirokchi o'chirildi.")
@@ -727,9 +762,9 @@ async def text_input(m: Message):
         if kind_b in ("s", "star", "stars"):
             q("UPDATE players SET stars=MAX(0, stars+?) WHERE id=?", amount, pid)
         elif kind_b in ("r", "reaksiya"):
-            q("UPDATE players SET reactions=MAX(0, reactions+?) WHERE id=?", amount, pid)
+            q("UPDATE players SET reactions=MAX(0, MIN(?, reactions+?)) WHERE id=?", MAX_REACTIONS, amount, pid)
         elif kind_b in ("k", "komment"):
-            q("UPDATE players SET comments=MAX(0, comments+?) WHERE id=?", amount, pid)
+            q("UPDATE players SET comments=MAX(0, MIN(?, comments+?)) WHERE id=?", MAX_COMMENTS, amount, pid)
         else:
             q("UPDATE players SET bonus=bonus+? WHERE id=?", amount, pid)
         states.pop(uid)
