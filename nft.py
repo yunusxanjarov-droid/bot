@@ -6,7 +6,7 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
-    BufferedInputFile, Message, CallbackQuery, MessageReactionUpdated,
+    BufferedInputFile, Message, CallbackQuery, MessageReactionUpdated, PreCheckoutQuery,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 )
 
@@ -22,7 +22,6 @@ CREATE TABLE IF NOT EXISTS players(id INTEGER PRIMARY KEY, contest INTEGER, user
   link TEXT, bonus INTEGER DEFAULT 0, UNIQUE(contest, user));
 CREATE TABLE IF NOT EXISTS votes(contest INTEGER, voter INTEGER, player INTEGER, UNIQUE(contest, voter));
 CREATE TABLE IF NOT EXISTS comment_votes(contest INTEGER, voter INTEGER, player INTEGER, UNIQUE(contest, voter));
-CREATE TABLE IF NOT EXISTS comment_entries(chat_id INTEGER, msg_id INTEGER PRIMARY KEY, contest INTEGER, voter INTEGER, player INTEGER);
 CREATE TABLE IF NOT EXISTS verified(user INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sponsors(chat INTEGER, sponsor INTEGER, username TEXT, UNIQUE(chat, sponsor));
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, ref INTEGER, banned INTEGER DEFAULT 0);
@@ -65,7 +64,7 @@ OWNER = "@Xanjarovvv707"
 ADMINS = "@Xanjarovvv707, @Crypto_saIIer"
 
 REACTION_PTS = 1
-COMMENT_PTS = 3
+COMMENT_PTS = 1
 STAR_PTS = 5
 MAX_REACTIONS = 300
 MAX_COMMENTS = 300
@@ -168,7 +167,7 @@ EMPTY = {"nft": "📂 Sizda faol NFT battle yo'q.",
 
 HELP = ("ℹ️ <b>Yordam</b>\n\n"
         f"💎 NFT battle — Reaksiya ({REACTION_PTS} ball, limit {MAX_REACTIONS}), "
-        f"Komment ({COMMENT_PTS} ball, limit {MAX_COMMENTS}), "
+        f"Komment ({COMMENT_PTS} ball, limit {MAX_COMMENTS}, kishi boshiga 1 marta), "
         f"Stars ({STAR_PTS} ball, VIP cheklovsiz).\n"
         "<b>Buyruqlar:</b> /apanel /top5 /top10 /tugat /top /export /ochir /qayta /homiy /cancel\n\n"
         f"👑 Adminlar: {ADMINS}\n🐞 Xatolar: {OWNER}")
@@ -255,12 +254,7 @@ def participant_card_text(p):
 
 
 def participant_card_kb(pid, active=True):
-    if not active:
-        return None
-    return Markup(inline_keyboard=[
-        [b(f"👍 Reaksiya (+{REACTION_PTS})", f"rbtn:{pid}"), b(f"⭐ Stars (+{STAR_PTS})", f"sbtn:{pid}")],
-        [b(f"💬 Komment (+{COMMENT_PTS})", f"cbtn:{pid}")],
-    ])
+    return None
 
 
 def nft_post(c, pcount):
@@ -363,6 +357,14 @@ async def panel(m, bot, chat):
         rows.append([b(f"🗑 {r['username']} ni olib tashlash", f"del:{chat}:{r['sponsor']}", style="danger")])
     rows.append([b("➕ Majburiy kanal qo'shish", f"add:{chat}", style="success")])
     await m.answer(f"⚙️ <b>Admin panel: {html.escape(ch['title'])}</b>", reply_markup=Markup(inline_keyboard=rows))
+
+
+async def render_gates_panel(send, rank: str):
+    rows = [[b(f"{'✅' if g['active'] else '❌'} {g['title']}", f"ap:gtoggle:{g['chat_id']}"),
+             b("🗑", f"ap:gdel:{g['chat_id']}")] for g in many("SELECT * FROM bot_gates")]
+    rows.append([b("➕ Kanal qo'shish", "ap:gadd", style="success")])
+    rows.append([b("⬅️ Admin Panel", "apanel")])
+    await send("🚪 <b>Botga kirish kanallari:</b>", reply_markup=Markup(inline_keyboard=rows))
 
 
 async def deep_link(m, action, cid):
@@ -587,7 +589,7 @@ async def join(m: Message, cid):
 
     if c["kind"] == "nft":
         try:
-            pmsg = await m.bot.send_message(c["chat"], participant_card_text(p), reply_markup=participant_card_kb(pid, True))
+            pmsg = await m.bot.send_message(c["chat"], participant_card_text(p))
             imsg = await m.bot.send_message(c["chat"], participant_info_text(p))
             q("UPDATE players SET post_msg=?, info_msg=? WHERE id=?", pmsg.message_id, imsg.message_id, pid)
         except Exception:
@@ -658,51 +660,29 @@ async def on_comment(m: Message):
         q("INSERT INTO comment_votes(contest,voter,player) VALUES(?,?,?)", p["contest"], m.from_user.id, p["id"])
     except sqlite3.IntegrityError:
         return
-    q("INSERT OR REPLACE INTO comment_entries(chat_id,msg_id,contest,voter,player) VALUES(?,?,?,?,?)",
-      m.chat.id, m.message_id, p["contest"], m.from_user.id, p["id"])
     q("UPDATE players SET comments=MIN(?, comments+1) WHERE id=?", MAX_COMMENTS, p["id"])
     await later_player(m.bot, p["id"])
     await later(m.bot, p["contest"])
 
 
-@dp.message(F.chat.type.in_({"group", "supergroup"}))
-async def on_comment_delete_sync(m: Message):
-    if m.reply_to_message or not m.from_user:
+@dp.pre_checkout_query()
+async def on_pre_checkout(pre: PreCheckoutQuery):
+    await pre.answer(ok=True)
+
+
+@dp.message(F.successful_payment)
+async def on_stars_paid(m: Message):
+    payload = m.successful_payment.invoice_payload or ""
+    if not payload.startswith("nft_stars:"):
         return
-    entry = one("SELECT * FROM comment_entries WHERE chat_id=? AND msg_id=?", m.chat.id, m.message_id)
-    if entry:
-        q("DELETE FROM comment_entries WHERE chat_id=? AND msg_id=?", m.chat.id, m.message_id)
-        q("DELETE FROM comment_votes WHERE contest=? AND voter=?", entry["contest"], entry["voter"])
-        q("UPDATE players SET comments=MAX(0, comments-1) WHERE id=?", entry["player"])
-        await later_player(m.bot, entry["player"])
-        await later(m.bot, entry["contest"])
-
-
-@dp.callback_query(F.data.startswith(("rbtn:", "sbtn:", "cbtn:")))
-async def card_buttons(cq: CallbackQuery):
-    kind, pid = cq.data.split(":")
-    pid = int(pid)
+    pid = int(payload.split(":")[1])
+    stars_count = max(1, int(m.successful_payment.total_amount))
     p = one("SELECT * FROM players WHERE id=?", pid)
-    c = p and one("SELECT * FROM contests WHERE id=? AND active=1", p["contest"])
-    if not c:
-        return await cq.answer("Battle tugagan.", show_alert=True)
-    if await is_admin(cq.bot, c["chat"], cq.from_user.id):
-        if kind == "rbtn":
-            q("UPDATE players SET reactions=MIN(?, reactions+1) WHERE id=?", MAX_REACTIONS, pid)
-        elif kind == "cbtn":
-            q("UPDATE players SET comments=MIN(?, comments+1) WHERE id=?", MAX_COMMENTS, pid)
-        else:
-            q("UPDATE players SET stars=stars+1 WHERE id=?", pid)
-        await cq.answer("Qo'shildi ✅ (admin)")
-        await later_player(cq.bot, pid)
-        await later(cq.bot, c["id"])
-    else:
-        tips = {
-            "rbtn": f"Postga 👍 reaksiya bosing (+{REACTION_PTS} ball, limit {MAX_REACTIONS})",
-            "sbtn": f"Stars yuboring (+{STAR_PTS} ball, VIP cheklovsiz)",
-            "cbtn": f"Post ostida 1 marta komment qoldiring (+{COMMENT_PTS} ball, limit {MAX_COMMENTS})",
-        }
-        await cq.answer(tips[kind], show_alert=True)
+    if not p:
+        return
+    q("UPDATE players SET stars=stars+? WHERE id=?", stars_count, pid)
+    await later_player(m.bot, pid)
+    await later(m.bot, p["contest"])
 
 
 async def admin_contest(m, args):
@@ -1033,21 +1013,17 @@ async def buttons(cq: CallbackQuery):
             states[uid] = ("ap_anons", None)
             return await send("📣 Anons xabarini yuboring (matn/rasm/video):")
         if sub == "gates" and has_rank(uid, "orta"):
-            rows = [[b(f"{'✅' if g['active'] else '❌'} {g['title']}", f"ap:gtoggle:{g['chat_id']}"),
-                     b("🗑", f"ap:gdel:{g['chat_id']}")] for g in many("SELECT * FROM bot_gates")]
-            rows.append([b("➕ Kanal qo'shish", "ap:gadd", style="success")])
-            rows.append([b("⬅️ Admin Panel", "apanel")])
-            return await send("🚪 <b>Botga kirish kanallari:</b>", reply_markup=Markup(inline_keyboard=rows))
+            return await render_gates_panel(send, rank)
         if sub == "gadd" and has_rank(uid, "orta"):
             states[uid] = ("ap_gate_add", None)
             return await send("Majburiy kanal @username yuboring:")
         if sub == "gtoggle" and has_rank(uid, "orta"):
             cid = int(parts[2])
             q("UPDATE bot_gates SET active=1-active WHERE chat_id=?", cid)
-            return await buttons(cq.model_copy(update={"data": "ap:gates"}))
+            return await render_gates_panel(send, rank)
         if sub == "gdel" and has_rank(uid, "orta"):
             q("DELETE FROM bot_gates WHERE chat_id=?", int(parts[2]))
-            return await buttons(cq.model_copy(update={"data": "ap:gates"}))
+            return await render_gates_panel(send, rank)
         if sub == "contests" and has_rank(uid, "orta"):
             rows = [[b(f"🏁 #{c['id']} ({c['kind']})", f"ap:cend:{c['id']}")]
                     for c in many("SELECT * FROM contests WHERE active=1 ORDER BY id DESC LIMIT 15")]
@@ -1068,9 +1044,8 @@ async def buttons(cq: CallbackQuery):
             return await send("Yuboring: <code>user_id 1</code> (ban) yoki <code>user_id 0</code> (unban)")
         if sub == "backup" and has_rank(uid, "kotta"):
             data_bytes = DB_PATH.read_bytes()
-            return await send(f"💾 Zaxira ({len(data_bytes)} bayt)") and await cq.message.answer_document(
-                BufferedInputFile(data_bytes, "data_backup.db")
-            )
+            await send(f"💾 Zaxira ({len(data_bytes)} bayt)")
+            return await cq.message.answer_document(BufferedInputFile(data_bytes, "data_backup.db"))
         return await send("⛔ Sizning rank yetarli emas.", reply_markup=apanel_kb(rank))
 
     if data.startswith("new:"):
@@ -1183,7 +1158,7 @@ async def main():
     asyncio.create_task(timer(bot))
     await dp.start_polling(
         bot,
-        allowed_updates=["message", "channel_post", "callback_query", "chat_member", "message_reaction"]
+        allowed_updates=["message", "channel_post", "callback_query", "chat_member", "message_reaction", "pre_checkout_query"]
     )
 
 
