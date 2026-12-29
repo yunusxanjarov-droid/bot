@@ -5,7 +5,10 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart, CommandObject
-from aiogram.types import BufferedInputFile, Message, CallbackQuery, InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
+from aiogram.types import (
+    BufferedInputFile, Message, CallbackQuery, MessageReactionUpdated,
+    InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
+)
 
 BASE = Path(__file__).parent
 db = sqlite3.connect(BASE / "data.db")
@@ -21,21 +24,47 @@ CREATE TABLE IF NOT EXISTS verified(user INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS sponsors(chat INTEGER, sponsor INTEGER, username TEXT, UNIQUE(chat, sponsor));
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, ref INTEGER);
 """)
-for col in ("prize TEXT DEFAULT ''", "ends INTEGER DEFAULT 0",
-            "rules TEXT DEFAULT ''", "started INTEGER DEFAULT 0"):
+
+for col in (
+    "prize TEXT DEFAULT ''",
+    "ends INTEGER DEFAULT 0",
+    "rules TEXT DEFAULT ''",
+    "started INTEGER DEFAULT 0",
+):
     try:
         db.execute("ALTER TABLE contests ADD COLUMN " + col)
     except sqlite3.OperationalError:
         pass
 
+for col in (
+    "username TEXT DEFAULT ''",
+    "post_msg INTEGER DEFAULT 0",
+    "reactions INTEGER DEFAULT 0",
+    "stars INTEGER DEFAULT 0",
+    "comments INTEGER DEFAULT 0",
+    "attempt INTEGER DEFAULT 1",
+):
+    try:
+        db.execute("ALTER TABLE players ADD COLUMN " + col)
+    except sqlite3.OperationalError:
+        pass
+
 dp = Dispatcher()
 pending = set()
+pending_players = set()
 states = {}
 BOT_NAME = ""
 TITLES = {"nft": "💎 NFT BATTLE", "vote": "🙋 OVOZLI BATTLE", "random": "🎁 RANDOM KONKURS"}
 MAX_PLAYERS = 50
 OWNER = "@Xanjarovvv707"
 ADMINS = "@Xanjarovvv707, @Crypto_saIIer"
+
+# Ball tizimi
+REACTION_PTS = 1
+STAR_PTS = 5
+COMMENT_PTS = 3
+
+MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
 
 
 def q(sql, *args):
@@ -70,7 +99,7 @@ def menu():
 
 WELCOME = ("🔥 <b>NFT Battle o'tkazmoqchimisiz?</b>\n\n"
            "Bot orqali kanalingizda NFT battle, ovozli battle yoki random konkurs o'tkazing.\n\n"
-           "📌 Botni kanalingizga admin qiling va tugmani tanlang (yoki kanalga #nft deb yozing).\n\n"
+           "📌 Botni kanalingizga admin qiling va tugmani tanlang.\n\n"
            "👮 Boshqarish faqat kanal adminlari uchun.\n\n🚀 Sinab ko'ring!")
 
 BACK = "⬅️ Orqaga"
@@ -98,18 +127,23 @@ EMPTY = {"nft": "📂 Sizda faol NFT battle yo'q.\n\n💎 «NFT battle yaratish�
 HELP = ("ℹ️ <b>Yordam</b>\n\n"
         "1️⃣ Botni kanalingizga admin qiling (post yozish, tahrirlash huquqi bilan).\n"
         "2️⃣ Menyudan kerakli bo'limni tanlang:\n"
-        "💎 NFT battle — ball to'plash battlesi, «Natijalar» orqali ovoz beriladi.\n"
-        "🙋 Battle — «Qatnashish» va ovoz berish. Obuna shart bo'lsa, chiqib ketgan odamning ovozi ayiriladi.\n"
+        "💎 NFT battle — Reaksiya (3 ball), Stars (5 ball), Komment (2 ball).\n"
+        "🙋 Battle — «Qatnashish» va tugmali ovoz berish.\n"
         "➕ Konkurs — tasodifiy g'olib.\n"
         "3️⃣ ⚙️ Sozlamalar — majburiy kanallar.\n\n"
-        "⭐ Komment, reaksiya, boost va stars ballari «Ball qo'shish» orqali qo'lda beriladi.\n"
-        "👮 Boshqarish faqat kanal egasi va adminlari uchun.\n\n"
         "<b>Buyruqlar:</b> /tugat /top /export /ochir /qayta /homiy /cancel\n\n"
         f"👑 Adminlar: {ADMINS}\n🐞 Xatolar haqida egasiga yozing: {OWNER}")
 
 
 def count(sql, *args):
     return one("SELECT COUNT(*) FROM " + sql, *args)[0]
+
+
+def player_score_expr():
+    return (
+        f"p.bonus + (p.reactions * {REACTION_PTS}) + (p.stars * {STAR_PTS}) "
+        f"+ (p.comments * {COMMENT_PTS}) + (SELECT COUNT(*) FROM votes v WHERE v.player=p.id)"
+    )
 
 
 def profile(user):
@@ -131,8 +165,82 @@ async def is_admin(bot, chat, user):
 
 
 def players(cid):
-    return many("""SELECT p.*, p.bonus + (SELECT COUNT(*) FROM votes v WHERE v.player=p.id) AS score
-                   FROM players p WHERE contest=? ORDER BY score DESC, p.id""", cid)
+    return many(f"""SELECT p.*, {player_score_expr()} AS score
+                    FROM players p WHERE contest=? ORDER BY score DESC, p.id""", cid)
+
+
+def prize_list(prize_text):
+    return [line.strip() for line in (prize_text or "").splitlines() if line.strip()]
+
+
+def medal(i):
+    return MEDALS.get(i, f"{i}.")
+
+
+def when(ts):
+    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
+
+
+def participant_card_text(p):
+    uname = f" (@{p['username']})" if p["username"] else ""
+    r_pts = p["reactions"] * REACTION_PTS
+    s_pts = p["stars"] * STAR_PTS
+    c_pts = p["comments"] * COMMENT_PTS
+    total = p["bonus"] + r_pts + s_pts + c_pts
+    return (
+        f"👤 Ishtirokchi: {html.escape(p['name'])}{html.escape(uname)} ({p['attempt']}-marta)\n\n"
+        f"👍 Reaksiyalar: {p['reactions']} ({r_pts} ball)\n"
+        f"⭐ Stars: {p['stars']} ({s_pts} ball)\n"
+        f"💬 Kommentlar: {p['comments']} ({c_pts} ball)\n\n"
+        f"📊 Jami: <b>{total} ball</b>"
+    )
+
+
+def participant_card_kb(pid, active=True):
+    if not active:
+        return None
+    return Markup(inline_keyboard=[
+        [b(f"👍 Reaksiya (+{REACTION_PTS})", f"rbtn:{pid}"), b(f"⭐ Stars (+{STAR_PTS})", f"sbtn:{pid}")],
+        [b(f"💬 Komment (+{COMMENT_PTS})", f"cbtn:{pid}")],
+    ])
+
+
+def nft_post(c, pcount):
+    cid = c["id"]
+    prizes = prize_list(c["prize"])
+    lines = ["🏆 <b>Yutuqlar</b>"]
+    if prizes:
+        for i, pr in enumerate(prizes, 1):
+            lines.append(f"{medal(i)} {i}-o'ringa: {html.escape(pr)}")
+    else:
+        lines.append(f"G'oliblar soni: {c['winners']} ta")
+
+    if c["ends"]:
+        lines.append(f"🕔 Tugash vaqti: {when(c['ends'])}")
+    if c["rules"]:
+        lines.append(f"\n{html.escape(c['rules'])}")
+
+    quote_body = "\n".join(lines)
+    text = (
+        f"🚀 <b>Like konkursga start berildi</b>\n\n"
+        f"<blockquote>{quote_body}</blockquote>\n\n"
+        f"<blockquote>Xammaga omad 🥳</blockquote>\n\n"
+        f"👥 Ishtirokchilar: {pcount}"
+    )
+
+    def link(label, action, style):
+        return b(label, url=f"https://t.me/{BOT_NAME}?start={action}_{cid}", style=style)
+
+    if c["active"]:
+        rows = [
+            [link("Ishtirok etish", "join", "success")],
+            [link("Natijalar", "res", "primary"), link("Ball qo'shish", "ball", "primary")],
+            [link("Sozlamalar", "set", "primary"), link("Tugatish", "end", "danger")],
+        ]
+    else:
+        text += "\n\n🏁 <b>Tugadi</b>"
+        rows = [[link("Natijalar", "res", "primary")]]
+    return text, Markup(inline_keyboard=rows)
 
 
 def post(cid):
@@ -157,52 +265,21 @@ def post(cid):
             if c["active"]:
                 rows.append([b(f"❤️ {p['name']} — {p['score']}", f"vote:{p['id']}")])
     if c["active"]:
-        rows.append([b("✅ Qatnashish", url=f"https://t.me/{BOT_NAME}?start=join_{cid}", style="success")])
+        rows.append([b("✅ Ishtirok etish", url=f"https://t.me/{BOT_NAME}?start=join_{cid}", style="success")])
     else:
         text += "\n\n🏁 <b>Tugadi</b>"
-    return text, Markup(inline_keyboard=rows)
-
-
-def when(ts):
-    return time.strftime("%d.%m.%Y %H:%M", time.localtime(ts))
-
-
-def nft_post(c, count):
-    cid = c["id"]
-    text = f"1️⃣2️⃣ <b>BATTLE BOSHLANDI</b> #{cid}\n"
-    for i, link in enumerate(c["prize"].split(), 1):
-        text += f"\n{i}️⃣ <b>O'RIN</b> = {html.escape(link)}\n"
-    if c["rules"]:
-        text += f"\n{html.escape(c['rules'])}\n"
-    text += f"\n👥 Ishtirokchilar: {count}"
-    if c["started"]:
-        text += f"\n🟢 START: {when(c['started'])}"
-    if c["ends"]:
-        text += f"\n🔴 STOP: {when(c['ends'])}"
-
-    def link(label, action, style):
-        return b(label, url=f"https://t.me/{BOT_NAME}?start={action}_{cid}", style=style)
-
-    if c["active"]:
-        rows = [[link("Qatnashish", "join", "success")],
-                [link("Natijalar", "res", "primary"), link("Tugatish", "end", "danger")],
-                [link("Sozlamalar", "set", "primary"), link("Ball qo'shish", "ball", "primary")]]
-    else:
-        text += "\n\n🏁 <b>Tugadi</b>"
-        rows = [[link("Natijalar", "res", "primary")]]
     return text, Markup(inline_keyboard=rows)
 
 
 async def results(m, c):
     ps = players(c["id"])
+    prizes = prize_list(c["prize"])
     lines, rows = [f"📊 <b>Battle #{c['id']} natijalari</b>"], []
     for i, p in enumerate(ps, 1):
-        medal = {1: "🥇", 2: "🥈", 3: "🥉"}.get(i, f"{i}.")
         name = html.escape(p["name"])
-        if p["link"]:
-            name = f'<a href="{html.escape(p["link"])}">{name}</a>'
-        lines.append(f"{medal} {name} — <b>{p['score']}</b> ball")
-        if c["active"]:
+        pr = f" — 🎁 {html.escape(prizes[i - 1])}" if i <= len(prizes) else ""
+        lines.append(f"{medal(i)} {name} — <b>{p['score']}</b> ball{pr}")
+        if c["active"] and c["kind"] != "nft":
             rows.append([b(f"❤️ {p['name']} — {p['score']}", f"vote:{p['id']}")])
     if not ps:
         lines.append("Hali ishtirokchi yo'q.")
@@ -238,15 +315,39 @@ async def deep_link(m, action, cid):
             inline_keyboard=[[b("Ha, tugatish", f"end:{cid}", style="danger")]]))
     states[m.from_user.id] = ("ball", cid)
     await results(m, c)
-    await m.answer("Yozing: o'rin ball\nMasalan: 2 8 (2-o'ringa 8 ball)")
+    await m.answer("Yozing: o'rin tur soni\n"
+                   "Masalan: 1 s 2 (1-o'ringa 2 ta stars = +10 ball)\n"
+                   "yoki: 1 r 3 (3 ta reaksiya = +9 ball)\n"
+                   "yoki: 1 k 5 (5 ta komment = +10 ball)\n"
+                   "Yoki oddiy: 1 10 (+10 bonus ball)")
 
 
 async def refresh(bot, cid):
     c = one("SELECT * FROM contests WHERE id=?", cid)
+    if not c:
+        return
     text, kb = post(cid)
     try:
         await bot.edit_message_text(text, chat_id=c["chat"], message_id=c["msg"], reply_markup=kb,
                                     disable_web_page_preview=c["kind"] != "nft")
+    except Exception:
+        pass
+
+
+async def refresh_player_card(bot, pid):
+    p = one("SELECT * FROM players WHERE id=?", pid)
+    if not p or not p["post_msg"]:
+        return
+    c = one("SELECT * FROM contests WHERE id=?", p["contest"])
+    if not c:
+        return
+    try:
+        await bot.edit_message_text(
+            participant_card_text(p),
+            chat_id=c["chat"],
+            message_id=p["post_msg"],
+            reply_markup=participant_card_kb(pid, bool(c["active"]))
+        )
     except Exception:
         pass
 
@@ -260,13 +361,22 @@ async def later(bot, cid):
     await refresh(bot, cid)
 
 
+async def later_player(bot, pid):
+    if pid in pending_players:
+        return
+    pending_players.add(pid)
+    await asyncio.sleep(1.5)
+    pending_players.discard(pid)
+    await refresh_player_card(bot, pid)
+
+
 async def create(bot, kind, chat, owner, winners=1, prize="", hours=0, rules=""):
     cid = q("INSERT INTO contests(kind,chat,owner,winners,prize,ends) VALUES(?,?,?,?,?,?)",
             kind, chat, owner, winners, prize, int(time.time() + hours * 3600) if hours else 0).lastrowid
     q("UPDATE contests SET rules=?, started=? WHERE id=?", rules, int(time.time()), cid)
     text, kb = post(cid)
     try:
-        msg = await bot.send_message(chat, text, reply_markup=kb)
+        msg = await bot.send_message(chat, text, reply_markup=kb, disable_web_page_preview=True)
     except Exception:
         q("DELETE FROM contests WHERE id=?", cid)
         raise
@@ -279,15 +389,22 @@ async def finish(bot, cid):
     if not q("UPDATE contests SET active=0 WHERE id=? AND active=1", cid).rowcount:
         return
     ps = players(cid)
+    prizes = prize_list(c["prize"])
     if not ps or (c["kind"] != "random" and ps[0]["score"] <= 0):
         result = "G'olib aniqlanmadi."
     else:
         if c["kind"] == "random":
             win = random.SystemRandom().sample(ps, min(c["winners"], len(ps)))
         else:
-            win = [p for p in ps if p["score"] == ps[0]["score"]]
-        result = "🏆 G'olib(lar):\n" + "\n".join(
-            f'<a href="tg://user?id={p["user"]}">{html.escape(p["name"])}</a>' for p in win)
+            win = ps[:max(c["winners"], len(prizes), 1)]
+        lines = []
+        for i, p in enumerate(win, 1):
+            pr = f" — 🎁 {html.escape(prizes[i - 1])}" if i <= len(prizes) else ""
+            lines.append(
+                f"{medal(i)} <a href=\"tg://user?id={p['user']}\">{html.escape(p['name'])}</a> "
+                f"({p['score']} ball){pr}"
+            )
+        result = "🏆 <b>G'oliblar:</b>\n" + "\n".join(lines)
     await refresh(bot, cid)
     await bot.send_message(c["chat"], f"<b>{TITLES[c['kind']]} #{cid} yakunlandi!</b>\n\n{result}")
 
@@ -338,12 +455,32 @@ async def join(m: Message, cid):
         return await m.answer("Siz allaqachon qatnashyapsiz ✅")
     if c["kind"] != "random" and len(players(cid)) >= MAX_PLAYERS:
         return await m.answer("Joylar to'ldi.")
+
+    uname = m.from_user.username or ""
+    attempt = count("players WHERE user=?", m.from_user.id) + 1
+    pid = q(
+        "INSERT INTO players(contest,user,name,username,attempt) VALUES(?,?,?,?,?)",
+        cid, m.from_user.id, m.from_user.full_name[:30], uname, attempt
+    ).lastrowid
+
     if c["kind"] == "nft":
-        states[m.from_user.id] = ("nftlink", cid)
-        return await m.answer("NFT sovg'angiz havolasini yuboring (https://t.me/nft/...)")
-    q("INSERT INTO players(contest,user,name) VALUES(?,?,?)", cid, m.from_user.id, m.from_user.full_name[:30])
+        p = one("SELECT * FROM players WHERE id=?", pid)
+        try:
+            pmsg = await m.bot.send_message(
+                c["chat"],
+                participant_card_text(p),
+                reply_markup=participant_card_kb(pid, True)
+            )
+            q("UPDATE players SET post_msg=? WHERE id=?", pmsg.message_id, pid)
+        except Exception:
+            pass
+
     await refresh(m.bot, cid)
-    await m.answer("Qo'shildingiz ✅")
+    await m.answer(
+        "✅ Tabriklaymiz, siz konkursga qo'shildingiz!\n"
+        "Kanalda sizning shaxsiy ovoz yig'ish postingiz chiqdi.\n"
+        f"👍 Reaksiya: {REACTION_PTS} ball | ⭐ Stars: {STAR_PTS} ball | 💬 Komment: {COMMENT_PTS} ball"
+    )
 
 
 @dp.message(Command("bekor", "cancel"), F.chat.type == "private")
@@ -372,6 +509,64 @@ async def check_captcha(cq: CallbackQuery):
     await captcha(cq.message.model_copy(update={"from_user": cq.from_user}).as_(cq.bot))
 
 
+# Kanalda postga reaksiya qo'yilganda avtomatik ball
+@dp.message_reaction()
+async def on_reaction(event: MessageReactionUpdated):
+    p = one("SELECT p.id, p.contest FROM players p JOIN contests c ON c.id=p.contest "
+            "WHERE c.chat=? AND p.post_msg=? AND c.active=1",
+            event.chat.id, event.message_id)
+    if not p:
+        return
+    old_c = len(event.old_reaction or [])
+    new_c = len(event.new_reaction or [])
+    diff = new_c - old_c
+    if diff == 0:
+        return
+    q("UPDATE players SET reactions=MAX(0, reactions+?) WHERE id=?", diff, p["id"])
+    await later_player(event.bot, p["id"])
+    await later(event.bot, p["contest"])
+
+
+# Kanalga ulangan komment guruhida izoh yozilganda avtomatik +2 ball
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.reply_to_message)
+async def on_comment(m: Message):
+    rep = m.reply_to_message
+    if not rep or not rep.forward_from_chat or not rep.forward_from_message_id:
+        return
+    p = one("SELECT p.id, p.contest FROM players p JOIN contests c ON c.id=p.contest "
+            "WHERE c.chat=? AND p.post_msg=? AND c.active=1",
+            rep.forward_from_chat.id, rep.forward_from_message_id)
+    if not p:
+        return
+    q("UPDATE players SET comments=comments+1 WHERE id=?", p["id"])
+    await later_player(m.bot, p["id"])
+    await later(m.bot, p["contest"])
+
+
+# Karta ostidagi tugmalar (ma'lumot / admin ball qo'shish)
+@dp.callback_query(F.data.startswith(("rbtn:", "sbtn:", "cbtn:")))
+async def card_buttons(cq: CallbackQuery):
+    kind, pid = cq.data.split(":")
+    pid = int(pid)
+    p = one("SELECT * FROM players WHERE id=?", pid)
+    c = p and one("SELECT * FROM contests WHERE id=? AND active=1", p["contest"])
+    if not c:
+        return await cq.answer("Battle tugagan.", show_alert=True)
+    if await is_admin(cq.bot, c["chat"], cq.from_user.id):
+        col = {"rbtn": "reactions", "sbtn": "stars", "cbtn": "comments"}[kind]
+        q(f"UPDATE players SET {col}={col}+1 WHERE id=?", pid)
+        await cq.answer("Qo'shildi ✅ (admin)")
+        await later_player(cq.bot, pid)
+        await later(cq.bot, c["id"])
+    else:
+        tips = {
+            "rbtn": f"Postga 👍 reaksiya bosing (+{REACTION_PTS} ball avtomatik)!",
+            "sbtn": f"Stars yuboring (+{STAR_PTS} ball admin tasdiqlaydi)!",
+            "cbtn": f"Post ostida komment qoldiring (+{COMMENT_PTS} ball avtomatik)!",
+        }
+        await cq.answer(tips[kind], show_alert=True)
+
+
 async def admin_contest(m, args):
     if not args or not args[0].isdigit():
         await m.answer("Konkurs raqamini yozing. Masalan: /top 5")
@@ -395,12 +590,12 @@ async def manage(m: Message, command: CommandObject):
         lines = [f"{i}. {html.escape(p['name'])} — {p['score']}" for i, p in enumerate(ps[:20], 1)]
         return await m.answer("\n".join(lines) or "Ishtirokchi yo'q.")
     if cmd == "export":
-        rows = ["orin;ism;telegram_id;ball;nft"]
+        rows = ["orin;ism;telegram_id;reaksiya;stars;komment;jami_ball"]
         for i, p in enumerate(ps, 1):
             name = p["name"].replace(";", " ").replace("\n", " ")
             if name.startswith(("=", "+", "-", "@")):
                 name = "'" + name
-            rows.append(f"{i};{name};{p['user']};{p['score']};{(p['link'] or '').replace(';', '')}")
+            rows.append(f"{i};{name};{p['user']};{p['reactions']};{p['stars']};{p['comments']};{p['score']}")
         data = "\n".join(rows).encode("utf-8-sig")
         return await m.answer_document(BufferedInputFile(data, f"konkurs_{c['id']}.csv"))
     if cmd == "ochir":
@@ -457,13 +652,10 @@ async def hashtag(m: Message):
 
 async def ask_next(m, uid, kind, chat):
     data = {"kind": kind, "chat": chat}
-    if kind == "random":
+    if kind in ("random", "nft"):
         states[uid] = ("winners", data)
-        return await m.answer("Nechta g'olib bo'lsin?")
+        return await m.answer("Nechta o'rin (g'olib) bo'lsin? (Masalan: 5)")
     states[uid] = ("prize", data)
-    if kind == "nft":
-        return await m.answer("Sovrin NFT havolalarini yuboring, har birini yangi qatordan "
-                              "(1, 2, 3-o'rin). Yo'q bo'lsa: -")
     await m.answer("Sovrin nima? (yo'q bo'lsa - yozing)")
 
 
@@ -491,15 +683,21 @@ async def text_input(m: Message):
     if step == "winners":
         if not t.isdigit() or not 1 <= int(t) <= 50:
             return await m.answer("1 dan 50 gacha son yozing.")
-        states[uid] = ("prize", {**data, "winners": int(t)})
+        n = int(t)
+        if data["kind"] == "nft":
+            states[uid] = ("nft_prize", {**data, "winners": n, "prizes": []})
+            return await m.answer("1-o'ringa qanaqa sovg'a berilsin?\n"
+                                  "(Masalan: t.me/nft/ViceCream-142454 yoki 💍 Uzuk gift)")
+        states[uid] = ("prize", {**data, "winners": n})
         return await m.answer("Sovrin nima? (yo'q bo'lsa - yozing)")
 
-    if step == "prize" and data["kind"] == "nft":
-        links = [] if t == "-" else t.split()
-        if len(links) > 10 or any(not x.startswith("https://t.me/nft/") or len(x) > 100 for x in links):
-            return await m.answer("Faqat https://t.me/nft/... havolalari (10 tagacha).")
-        states[uid] = ("rules", {**data, "prize": "\n".join(links)})
-        return await m.answer("Battle shartlarini yozing (ball sistema va h.k.). Yo'q bo'lsa: -")
+    if step == "nft_prize":
+        prizes = [*data["prizes"], t]
+        if len(prizes) < data["winners"]:
+            states[uid] = ("nft_prize", {**data, "prizes": prizes})
+            return await m.answer(f"{len(prizes) + 1}-o'ringa qanaqa sovg'a berilsin?")
+        states[uid] = ("rules", {**data, "prize": "\n".join(prizes)})
+        return await m.answer("Qo'shimcha shartlar bo'lsa yozing. Yo'q bo'lsa: -")
 
     if step == "rules":
         if len(t) > 2000:
@@ -508,18 +706,34 @@ async def text_input(m: Message):
         return await m.answer("Necha soatdan keyin tugasin? (0 = qo'lda tugataman)")
 
     if step == "ball":
+        parts = t.split()
         try:
-            num, amount = map(int, t.split())
+            if len(parts) == 2:
+                num, amount = int(parts[0]), int(parts[1])
+                kind_b = "b"
+            elif len(parts) == 3:
+                num, kind_b, amount = int(parts[0]), parts[1].lower(), int(parts[2])
+            else:
+                raise ValueError
         except ValueError:
-            return await m.answer("Masalan: 2 8")
+            return await m.answer("Masalan: 1 s 2 (1-o'ringa 2 stars) yoki 1 10 (+10 ball)")
         c = one("SELECT * FROM contests WHERE id=? AND active=1", data)
         ps = players(data)
         if not c or not await is_admin(m.bot, c["chat"], uid):
             return await m.answer("Mumkin emas.")
         if not 1 <= num <= len(ps) or abs(amount) > 1_000_000:
             return await m.answer("Bunday o'rin yo'q yoki ball juda katta.")
-        q("UPDATE players SET bonus=bonus+? WHERE id=?", amount, ps[num - 1]["id"])
+        pid = ps[num - 1]["id"]
+        if kind_b in ("s", "star", "stars"):
+            q("UPDATE players SET stars=MAX(0, stars+?) WHERE id=?", amount, pid)
+        elif kind_b in ("r", "reaksiya"):
+            q("UPDATE players SET reactions=MAX(0, reactions+?) WHERE id=?", amount, pid)
+        elif kind_b in ("k", "komment"):
+            q("UPDATE players SET comments=MAX(0, comments+?) WHERE id=?", amount, pid)
+        else:
+            q("UPDATE players SET bonus=bonus+? WHERE id=?", amount, pid)
         states.pop(uid)
+        await refresh_player_card(m.bot, pid)
         await refresh(m.bot, data)
         return await m.answer("Ball qo'shildi ✅")
 
@@ -548,21 +762,11 @@ async def text_input(m: Message):
         if not await is_admin(m.bot, data["chat"], uid):
             return await m.answer("Siz admin emassiz.")
         try:
-            cid = await create(m.bot, owner=uid, hours=int(t), **data)
+            create_data = {k: v for k, v in data.items() if k != "prizes"}
+            cid = await create(m.bot, owner=uid, hours=int(t), **create_data)
         except Exception:
             return await m.answer("Post chiqmadi. Botga 'Post yozish' huquqini bering.")
         return await m.answer(f"Tayyor ✅ Kanalga joylandi (#{cid}).", reply_markup=menu())
-
-    if step == "nftlink":
-        if not t.startswith("https://t.me/nft/") or " " in t or len(t) > 100:
-            return await m.answer("Havola https://t.me/nft/ bilan boshlanishi kerak.")
-        states.pop(uid)
-        if not one("SELECT 1 FROM contests WHERE id=? AND active=1", data):
-            return await m.answer("Battle tugagan.")
-        q("INSERT OR IGNORE INTO players(contest,user,name,link) VALUES(?,?,?,?)",
-          data, uid, m.from_user.full_name[:30], t)
-        await refresh(m.bot, data)
-        return await m.answer("NFT'ingiz battlega qo'shildi ✅")
 
     if step == "points":
         parts = t.split()
@@ -578,6 +782,7 @@ async def text_input(m: Message):
             return await m.answer("Bunday o'rin yo'q yoki ball juda katta.")
         q("UPDATE players SET bonus=bonus+? WHERE id=?", amount, ps[num - 1]["id"])
         states.pop(uid)
+        await refresh_player_card(m.bot, ps[num - 1]["id"])
         await refresh(m.bot, cid)
         return await m.answer("Ball qo'shildi ✅", reply_markup=menu())
 
@@ -753,7 +958,10 @@ async def main():
     print(f"Bot ishlayapti: @{BOT_NAME}  (to'xtatish: Ctrl+C)")
     await start_health_server()
     asyncio.create_task(timer(bot))
-    await dp.start_polling(bot)
+    await dp.start_polling(
+        bot,
+        allowed_updates=["message", "channel_post", "callback_query", "chat_member", "message_reaction"]
+    )
 
 
 if __name__ == "__main__":
