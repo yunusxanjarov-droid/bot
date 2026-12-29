@@ -717,13 +717,10 @@ async def member_left(event):
 
 
 def read_token():
-    env_token = os.getenv("BOT_TOKEN")
-    if env_token:
-        return env_token.strip()
-    f = BASE / "token.txt"
-    if not f.exists():
-        f.write_text(input("BotFather bergan YANGI tokenni joylang va Enter bosing: ").strip())
-    return f.read_text().strip()
+    token = os.getenv("BOT_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("BOT_TOKEN environment variable is not set.")
+    return token
 
 
 async def start_health_server():
