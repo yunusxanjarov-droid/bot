@@ -31,7 +31,13 @@ def tg_api(method, **params):
 
 
 def restore_db():
-    """Kanalda qadalgan oxirgi zaxirani tiklaydi. Xato bo'lsa bot to'xtaydi (zaxira ustiga bo'sh baza yozilmasin)."""
+    """Faqat lokal baza mavjud bo'lmasa, Telegram zaxirasidan tiklaydi."""
+    # Muhim: har safar bot qayta ishga tushganda eski backupni ustidan yozish
+    # yangi foydalanuvchilarni yo'qotib, statistikani kamaytirib yuborardi.
+    if DB_PATH.exists() and DB_PATH.stat().st_size > 0:
+        print(f"Mavjud baza saqlandi, backup bilan almashtirilmadi: {DB_PATH}")
+        return
+
     if not BACKUP_CHAT:
         print("DIQQAT: BACKUP_CHAT yo'q, baza zaxiralanmaydi!")
         return
