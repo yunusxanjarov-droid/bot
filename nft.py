@@ -130,6 +130,11 @@ try:
     db.execute("ALTER TABLE shop_orders ADD COLUMN status TEXT DEFAULT 'pending'")
 except sqlite3.OperationalError:
     pass
+try:
+    db.execute("ALTER TABLE promocodes ADD COLUMN som_amount INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+db.execute("CREATE TABLE IF NOT EXISTS known_chats(id INTEGER PRIMARY KEY, title TEXT DEFAULT '', chat_type TEXT DEFAULT '')")
 
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
@@ -138,8 +143,16 @@ RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
 REF_BONUS = 500
 SHOP_ITEMS = {
-    "bear15": ("15 stars ayiqcha", 3000),
-    "stars50": ("50 stars", 13000),
+    "bear15": ("🧸 15 stars", 3000),
+    "heart15": ("💝 15 stars", 3000),
+    "gift25": ("🎁 25 stars", 5000),
+    "rose25": ("🌹 25 stars", 5000),
+    "cake50": ("🎂 50 stars", 10000),
+    "bouquet50": ("💐 50 stars", 10000),
+    "rocket50": ("🚀 50 stars", 10000),
+    "gem100": ("💎 100 stars", 20000),
+    "trophy100": ("🏆 100 stars", 20000),
+    "ring100": ("💍 100 stars", 20000),
 }
 
 dp = Dispatcher()
@@ -232,39 +245,63 @@ def get_discount(code: str) -> int:
 
 def item_price(code: str) -> tuple[int, int]:
     _, base_price = SHOP_ITEMS[code]
-    pct = get_discount(code)
+    pct = max(get_discount(code), get_discount("all"))
     final_price = max(0, round(base_price * (100 - pct) / 100))
     return final_price, pct
 
 
+def record_chat(chat):
+    if chat and chat.type in ("group", "supergroup", "channel"):
+        q(
+            "INSERT OR REPLACE INTO known_chats(id, title, chat_type) VALUES(?,?,?)",
+            chat.id, (chat.title or "")[:120], chat.type
+        )
+
+
+def all_admin_chat_ids() -> list[int]:
+    ids = set()
+    for sql in (
+        "SELECT id FROM known_chats",
+        "SELECT id FROM channels",
+        "SELECT chat_id AS id FROM bot_gates",
+        "SELECT sponsor AS id FROM sponsors",
+        "SELECT chat AS id FROM threads",
+    ):
+        for row in many(sql):
+            if row["id"]:
+                ids.add(int(row["id"]))
+    return list(ids)
+
+
 def menu():
     return Markup(inline_keyboard=[
-        [b("💎 NFT battle yaratish", "new:nft", style="primary"), b("📂 Mening NFT battlelarim", "my:nft")],
-        [b("🙋 Battle yaratish", "new:vote", style="primary"), b("📋 Mening ovoz battlelarim", "my:vote")],
-        [b("➕ Konkurs yaratish", "new:random", style="primary"), b("🔮 Mening konkurslarim", "my:random")],
-        [b("🔗 Referal", "ref_menu", style="success"), b("🏆 Ref Top", "ref_top")],
-        [b("🏪 Do'kon", "shop", style="success"), b("🎟 Promocode", "promo_use")],
-        [b("👤 Profil / Balans", "link"), b("⚙️ Sozlamalar", "settings")],
-        [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats")],
-        [b("ℹ️ Yordam", "help"), b("🌐 Til", "lang_menu")],
+        [b("💎 NFT battle yaratish", "new:nft", style="primary"), b("📂 Mening NFT battlelarim", "my:nft", style="primary")],
+        [b("🙋 Battle yaratish", "new:vote", style="primary"), b("📋 Mening ovoz battlelarim", "my:vote", style="primary")],
+        [b("➕ Konkurs yaratish", "new:random", style="primary"), b("🔮 Mening konkurslarim", "my:random", style="primary")],
+        [b("🔗 Referal", "ref_menu", style="success"), b("🏆 Ref Top", "ref_top", style="success")],
+        [b("🏪 Do'kon", "shop", style="success"), b("🎟 Promocode", "promo_use", style="success")],
+        [b("👤 Profil / Balans", "link", style="primary"), b("⚙️ Sozlamalar", "settings", style="primary")],
+        [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats", style="primary")],
+        [b("ℹ️ Yordam", "help", style="primary"), b("🌐 Til", "lang_menu", style="success")],
     ])
 
 
 def apanel_kb(rank: str):
     lvl = RANK_LEVEL.get(rank, 0)
     rows = [
-        [b("📊 Statistika", "ap:stats"), b("📣 Anons", "ap:anons")],
-        [b("➕ Ball qo'shish", "ap:pt_add"), b("➖ Ball ayirish", "ap:pt_sub")],
-        [b("💵 Balans +/-", "ap:bal_edit"), b("✏️ Ref tahrir", "ap:ref_edit")],
-        [b("🏆 Top 5", "ap:top:5"), b("🥇 Top 10", "ap:top:10")],
-        [b("👥 Referal Top", "ap:reftop"), b("🏷 Chegirma", "ap:disc")],
-        [b("🎟 Promo yaratish", "ap:promo_new")],
+        [b("📊 Statistika", "ap:stats", style="primary"), b("📣 Anons", "ap:anons", style="primary")],
+        [b("➕ Ball qo'shish", "ap:pt_add", style="success"), b("➖ Ball ayirish", "ap:pt_sub", style="danger")],
+        [b("💵 Balans +/-", "ap:bal_edit", style="success"), b("✏️ Ref tahrir", "ap:ref_edit", style="primary")],
+        [b("🏆 Top 5", "ap:top:5", style="primary"), b("🥇 Top 10", "ap:top:10", style="primary")],
+        [b("👥 Referal Top", "ap:reftop", style="success"), b("🏷 Chegirma", "ap:disc", style="success")],
+        [b("🎟 Promo yaratish", "ap:promo_new", style="success")],
     ]
     if lvl >= 2:
-        rows.append([b("🚪 Kirish kanallari", "ap:gates"), b("📋 Faol konkurslar", "ap:contests")])
+        rows.append([b("🚪 Kirish kanallari", "ap:gates", style="primary"), b("📋 Faol konkurslar", "ap:contests", style="primary")])
     if lvl >= 3:
-        rows.append([b("👮 Adminlar", "ap:admins"), b("👤 User boshqaruv", "ap:user")])
-        rows.append([b("💾 Baza zaxira", "ap:backup")])
+        rows.append([b("📢 Guruh/kanallarga anons", "ap:chat_anons", style="primary")])
+        rows.append([b("👮 Adminlar", "ap:admins", style="primary"), b("👤 User boshqaruv", "ap:user", style="danger")])
+        rows.append([b("💾 Baza zaxira", "ap:backup", style="success")])
     rows.append([b("⬅️ Asosiy menyu", "back")])
     return Markup(inline_keyboard=rows)
 
@@ -505,7 +542,7 @@ async def lang_middleware(make_request, bot, method):
 
 
 def lang_kb():
-    return Markup(inline_keyboard=[[b(name, f"lang:{code}")] for code, name in LANGS.items()])
+    return Markup(inline_keyboard=[[b(name, f"lang:{code}", style="primary")] for code, name in LANGS.items()])
 
 
 @dp.callback_query(F.data.startswith("lang:"))
@@ -1250,15 +1287,27 @@ async def on_reaction_count(event: MessageReactionCountUpdated):
         await later(event.bot, p["contest"])
 
 
+@dp.my_chat_member()
+async def on_my_chat_member(event):
+    status = event.new_chat_member.status
+    if status in ("left", "kicked"):
+        q("DELETE FROM known_chats WHERE id=?", event.chat.id)
+    else:
+        record_chat(event.chat)
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.is_automatic_forward)
 async def on_channel_post_copy(m: Message):
+    record_chat(m.chat)
     origin = m.forward_origin
     if getattr(origin, "type", None) == "channel":
+        record_chat(origin.chat)
         q("INSERT OR REPLACE INTO threads VALUES(?,?,?,?)", m.chat.id, m.message_id, origin.chat.id, origin.message_id)
 
 
 @dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_comment(m: Message):
+    record_chat(m.chat)
     if not m.from_user:
         return
     rep = m.reply_to_message
@@ -1423,6 +1472,16 @@ async def text_input(m: Message):
             return await m.answer("❌ Siz bu promocodedan allaqachon foydalangansiz.", reply_markup=menu())
         q("INSERT INTO promo_uses(code,user_id) VALUES(?,?)", code, uid)
         q("UPDATE promocodes SET used_count=used_count+1 WHERE code=?", code)
+        som_val = int(pr["som_amount"] or 0) if "som_amount" in pr.keys() else 0
+        if som_val > 0:
+            q("UPDATE users SET balance=balance+? WHERE id=?", som_val, uid)
+            u_now = one("SELECT balance FROM users WHERE id=?", uid)
+            msg = (
+                f"✅ Promocode qabul qilindi!\n"
+                f"💵 Balansingizga <b>+{som_val} so'm</b> qo'shildi!\n"
+                f"💰 Yangi balansingiz: <b>{u_now['balance']} so'm</b>"
+            )
+            return await m.answer(msg, reply_markup=menu())
         msg = (
             f"✅ Promocode qabul qilindi!\n"
             f"🎁 Sovg'a: <b>{html.escape(pr['item'])}</b>\n\n"
@@ -1443,6 +1502,35 @@ async def text_input(m: Message):
             except Exception:
                 pass
         return await m.answer(f"📣 Anons yuborildi: {sent} ta foydalanuvchiga.", reply_markup=apanel_kb(get_rank(uid)))
+
+    if step == "ap_chat_anons" and has_rank(uid, "kotta"):
+        states.pop(uid)
+        me = await m.bot.me()
+        sent = 0
+        skipped = 0
+        for chat_id in all_admin_chat_ids():
+            try:
+                member = await m.bot.get_chat_member(chat_id, me.id)
+                if member.status not in ("administrator", "creator"):
+                    skipped += 1
+                    continue
+                await m.bot.copy_message(chat_id, m.chat.id, m.message_id)
+                sent += 1
+                await asyncio.sleep(0.1)
+            except TelegramRetryAfter as e:
+                await asyncio.sleep(e.retry_after)
+                try:
+                    await m.bot.copy_message(chat_id, m.chat.id, m.message_id)
+                    sent += 1
+                except Exception:
+                    skipped += 1
+            except Exception as e:
+                print(f"Guruh/kanal anons xatosi ({chat_id}): {e}")
+                skipped += 1
+        return await m.answer(
+            f"📢 Guruh va kanallarga anons yuborildi: <b>{sent}</b> ta (o'tkazib yuborildi: {skipped}).",
+            reply_markup=apanel_kb(get_rank(uid))
+        )
 
     if step == "ap_pts" and has_rank(uid, "kichik"):
         states.pop(uid)
@@ -1517,12 +1605,29 @@ async def text_input(m: Message):
         if secs is None:
             return await m.answer("Format: <code>kun:soat:minut</code>", reply_markup=apanel_kb(get_rank(uid)))
         expires = int(time.time()) + secs if secs else 0
+        if data["code"] == "all":
+            if data["pct"] == 0:
+                q("DELETE FROM shop_discounts")
+                return await m.answer("✅ Barcha chegirmalar bekor qilindi (0%).", reply_markup=apanel_kb(get_rank(uid)))
+            q("INSERT OR REPLACE INTO shop_discounts(code,percent,expires) VALUES('all',?,?)",
+              data["pct"], expires)
+            return await m.answer(f"✅ Hamma mahsulotlarga <b>{data['pct']}%</b> chegirma saqlandi!", reply_markup=apanel_kb(get_rank(uid)))
+        if data["pct"] == 0:
+            q("DELETE FROM shop_discounts WHERE code=?", data["code"])
+            return await m.answer("✅ Chegirma bekor qilindi (0%).", reply_markup=apanel_kb(get_rank(uid)))
         q("INSERT OR REPLACE INTO shop_discounts(code,percent,expires) VALUES(?,?,?)",
           data["code"], data["pct"], expires)
         return await m.answer(f"✅ Chegirma saqlandi: {data['pct']}%.", reply_markup=apanel_kb(get_rank(uid)))
 
+    if step == "ap_promo_som_amt" and has_rank(uid, "kichik"):
+        if not t.isdigit() or int(t) < 1:
+            return await m.answer("Musbat son kiriting (masalan: 5000).")
+        som_val = int(t)
+        states[uid] = ("ap_promo_new", {"item": f"{som_val} so'm", "som": som_val})
+        return await m.answer(f"Sovg'a: <b>{som_val} so'm</b>\nYuboring: <code>KOD limit</code> (masalan: BONUS5K 10)")
+
     if step == "ap_promo_custom_item" and has_rank(uid, "kichik"):
-        states[uid] = ("ap_promo_new", t[:120])
+        states[uid] = ("ap_promo_new", {"item": t[:120], "som": 0})
         return await m.answer(f"Sovg'a: <b>{html.escape(t[:120])}</b>\nYuboring: <code>KOD limit</code> (masalan: GIFT10 5)")
 
     if step == "ap_promo_new" and has_rank(uid, "kichik"):
@@ -1532,9 +1637,13 @@ async def text_input(m: Message):
             return await m.answer("Format: <code>KOD limit</code> (masalan: VIP2026 5)", reply_markup=apanel_kb(get_rank(uid)))
         code = parts[0].upper()
         limit_n = int(parts[1])
-        q("INSERT OR REPLACE INTO promocodes(code,item,max_uses,used_count) VALUES(?,?,?,0)",
-          code, data, limit_n)
-        return await m.answer(f"✅ Promocode yaratildi: <b>{code}</b> — {html.escape(data)} ({limit_n} ta)",
+        if isinstance(data, dict):
+            item_txt, som_val = data["item"], int(data.get("som", 0))
+        else:
+            item_txt, som_val = str(data), 0
+        q("INSERT OR REPLACE INTO promocodes(code,item,max_uses,used_count,som_amount) VALUES(?,?,?,0,?)",
+          code, item_txt, limit_n, som_val)
+        return await m.answer(f"✅ Promocode yaratildi: <b>{code}</b> — {html.escape(item_txt)} ({limit_n} ta)",
                               reply_markup=apanel_kb(get_rank(uid)))
 
     if step == "ap_gate_add" and has_rank(uid, "orta") and invite_link(t):
@@ -1775,16 +1884,14 @@ async def buttons(cq: CallbackQuery):
     if data == "shop":
         u = one("SELECT balance FROM users WHERE id=?", uid)
         bal = u["balance"] if u else 0
-        p_bear, d_bear = item_price("bear15")
-        p_stars, d_stars = item_price("stars50")
-        t_bear = f"🧸 15 stars ayiqcha — {p_bear} so'm" + (f" (-{d_bear}%)" if d_bear else "")
-        t_stars = f"⭐ 50 stars — {p_stars} so'm" + (f" (-{d_stars}%)" if d_stars else "")
-        kb = Markup(inline_keyboard=[
-            [b(t_bear, "buy:bear15", style="primary")],
-            [b(t_stars, "buy:stars50", style="primary")],
-            [b(BACK, "back")],
-        ])
-        return await send(f"🏪 <b>Do'kon</b>\n💰 Balansingiz: <b>{bal} so'm</b>", reply_markup=kb)
+        rows = []
+        for idx, (code, (label, _)) in enumerate(SHOP_ITEMS.items()):
+            pr_val, disc = item_price(code)
+            txt = f"{label} — {pr_val} so'm" + (f" (-{disc}%)" if disc else "")
+            btn_style = "success" if disc else ("primary" if idx % 2 == 0 else "primary")
+            rows.append([b(txt, f"buy:{code}", style=btn_style)])
+        rows.append([b(BACK, "back")])
+        return await send(f"🏪 <b>Do'kon</b>\n💰 Balansingiz: <b>{bal} so'm</b>", reply_markup=Markup(inline_keyboard=rows))
 
     if data.startswith(("buy:", "buyok:")):
         parts = data.split(":")
@@ -1966,12 +2073,13 @@ async def buttons(cq: CallbackQuery):
                 + f"\n\nYuboring: <code>@username soni [balans_delta]</code> (masalan: <code>@user 3</code> yoki <code>@user {sign}3 {sign}1500</code>)"
             )
         if sub == "disc" and has_rank(uid, "kichik"):
-            kb = Markup(inline_keyboard=[
-                [b("🧸 15 stars ayiqcha", "ap:disc_p:bear15")],
-                [b("⭐ 50 stars", "ap:disc_p:stars50")],
-                [b("⬅️ Admin Panel", "apanel_open")],
-            ])
-            return await send("Qaysi mahsulotga chegirma qilamiz?", reply_markup=kb)
+            items_list = list(SHOP_ITEMS.items())
+            rows = [[b("🌍 Hamma narsaga chegirma", "ap:disc_p:all", style="success")]]
+            for i in range(0, len(items_list), 2):
+                pair = items_list[i:i + 2]
+                rows.append([b(lbl, f"ap:disc_p:{code}", style="primary") for code, (lbl, _) in pair])
+            rows.append([b("⬅️ Admin Panel", "apanel_open")])
+            return await send("Qaysi mahsulotga chegirma qilamiz?", reply_markup=Markup(inline_keyboard=rows))
         if sub == "disc_p" and has_rank(uid, "kichik"):
             code = parts[2]
             kb = Markup(inline_keyboard=[
@@ -1988,12 +2096,17 @@ async def buttons(cq: CallbackQuery):
             states[uid] = ("ap_disc_dur", {"code": code, "pct": pct})
             return await send("Chegirma muddatini kiriting (<code>kun:soat:minut</code>, 0:0:0 = cheksiz):")
         if sub == "promo_new" and has_rank(uid, "kichik"):
-            kb = Markup(inline_keyboard=[
-                [b("🧸 15 stars ayiqcha", "ap:promo_i:bear15")],
-                [b("⭐ 50 stars", "ap:promo_i:stars50")],
-                [b("✍️ Boshqa narsa (qo'lda yozish)", "ap:promo_custom")],
-            ])
-            return await send("Promocode uchun sovg'ani tanlang yoki o'zingiz yozing:", reply_markup=kb)
+            items_list = list(SHOP_ITEMS.items())
+            rows = [[b("💵 So'm berish", "ap:promo_som", style="success")]]
+            for i in range(0, len(items_list), 2):
+                pair = items_list[i:i + 2]
+                rows.append([b(lbl, f"ap:promo_i:{code}", style="primary") for code, (lbl, _) in pair])
+            rows.append([b("✍️ Boshqa narsa (qo'lda yozish)", "ap:promo_custom", style="primary")])
+            rows.append([b("⬅️ Admin Panel", "apanel_open")])
+            return await send("Promocode uchun sovg'ani tanlang yoki o'zingiz yozing:", reply_markup=Markup(inline_keyboard=rows))
+        if sub == "promo_som" and has_rank(uid, "kichik"):
+            states[uid] = ("ap_promo_som_amt", None)
+            return await send("💵 Necha so'm berilsin? (masalan: 5000)")
         if sub == "promo_custom" and has_rank(uid, "kichik"):
             states[uid] = ("ap_promo_custom_item", None)
             return await send("Bermoqchi bo'lgan sovg'ani yozing:")
@@ -2007,6 +2120,9 @@ async def buttons(cq: CallbackQuery):
         if sub == "anons" and has_rank(uid, "kichik"):
             states[uid] = ("ap_anons", None)
             return await send("📣 Anons xabarini yuboring:")
+        if sub == "chat_anons" and has_rank(uid, "kotta"):
+            states[uid] = ("ap_chat_anons", None)
+            return await send("📢 Barcha kanal va guruhlarga yuboriladigan anons xabarini yuboring (/cancel — bekor):")
         if sub == "gates" and has_rank(uid, "orta"):
             return await render_gates_panel(send)
         if sub == "gadd" and has_rank(uid, "orta"):
@@ -2203,7 +2319,7 @@ async def main():
     await dp.start_polling(
         bot,
         allowed_updates=[
-            "message", "channel_post", "chat_join_request", "callback_query", "chat_member",
+            "message", "channel_post", "chat_join_request", "callback_query", "chat_member", "my_chat_member",
             "message_reaction", "message_reaction_count", "pre_checkout_query"
         ],
         close_bot_session=False
