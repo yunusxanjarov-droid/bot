@@ -1,4 +1,6 @@
-import asyncio, html, os, random, re, sqlite3, time
+import asyncio, html, json, os, random, re, sqlite3, time
+from urllib.parse import urlencode
+from urllib.request import urlopen
 from types import SimpleNamespace
 from pathlib import Path
 
@@ -16,6 +18,38 @@ from aiogram.types import (
 BASE = Path(__file__).parent
 DB_PATH = Path(os.getenv("DB_PATH") or BASE / "data.db")
 print("Baza:", DB_PATH, "(bor)" if DB_PATH.exists() else "(YANGI, bo'sh)")
+
+
+# ---------------- ZAXIRA (Render bepul tarifi uchun) ----------------
+BACKUP_CHAT = os.getenv("BACKUP_CHAT", "").strip()  # yopiq kanal ID (-100...)
+
+
+def tg_api(method, **params):
+    url = f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN', '').strip()}/{method}?{urlencode(params)}"
+    with urlopen(url, timeout=30) as r:
+        return json.load(r)["result"]
+
+
+def restore_db():
+    """Kanalda qadalgan oxirgi zaxirani tiklaydi. Xato bo'lsa bot to'xtaydi (zaxira ustiga bo'sh baza yozilmasin)."""
+    if not BACKUP_CHAT:
+        print("DIQQAT: BACKUP_CHAT yo'q, baza zaxiralanmaydi!")
+        return
+    pinned = tg_api("getChat", chat_id=BACKUP_CHAT).get("pinned_message")
+    if not pinned:
+        print("Zaxira hali yo'q, hozirgi baza ishlatiladi.")
+        return
+    doc = pinned.get("document")
+    if not doc or not doc.get("file_name", "").endswith(".db"):
+        raise RuntimeError("Zaxira kanalida boshqa xabar qadalgan. Oxirgi data.db faylini qayta qadang.")
+    path = tg_api("getFile", file_id=doc["file_id"])["file_path"]
+    with urlopen(f"https://api.telegram.org/file/bot{os.getenv('BOT_TOKEN', '').strip()}/{path}", timeout=60) as r:
+        data = r.read()
+    DB_PATH.write_bytes(data)
+    print(f"Baza zaxiradan tiklandi ({len(data)} bayt)")
+
+
+restore_db()
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -507,13 +541,31 @@ def fmt_dhm(sec: int) -> str:
     return f"{d}k {h}s {m}m"
 
 
+def score_of(p):
+    return next((x["score"] for x in players(p["contest"]) if x["id"] == p["id"]), 0)
+
+
+def participant_kb(p):
+    c = one("SELECT kind, active FROM contests WHERE id=?", p["contest"])
+    if not c or c["kind"] != "vote" or not c["active"]:
+        return None
+    return Markup(inline_keyboard=[[b(f"Ovoz berish ({score_of(p)})", f"vote:{p['id']}")]])
+
+
 def participant_card_text(p):
     uname = f" (@{p['username']})" if p["username"] else ""
     r_cnt = min(p["reactions"], MAX_REACTIONS)
     c_cnt = min(p["comments"], MAX_COMMENTS)
     total = p["bonus"] + r_cnt * REACTION_PTS + p["stars"] * STAR_PTS + c_cnt * COMMENT_PTS
     c = one("SELECT kind FROM contests WHERE id=?", p["contest"])
-    title = "OVOZLI BATTLE" if c and c["kind"] == "vote" else "NFT BATTLE"
+    if c and c["kind"] == "vote":
+        num = count("players WHERE contest=? AND id<=?", p["contest"], p["id"])
+        return (
+            f"🔢 <b>№ {num}</b>\n"
+            f"👤 <i>{html.escape(p['name'])}{html.escape(uname)}</i>\n"
+            f"👍 <b>Ovozlar: {score_of(p)}</b>"
+        )
+    title = "NFT BATTLE"
     return (
         f"{title}\n"
         f"👤 Ishtirokchi: {html.escape(p['name'])}{html.escape(uname)} ({p['attempt']}-marta)\n\n"
@@ -685,7 +737,8 @@ async def refresh_player_card(bot, pid):
     if not c:
         return
     try:
-        await bot.edit_message_text(participant_card_text(p), chat_id=c["chat"], message_id=p["post_msg"])
+        await bot.edit_message_text(participant_card_text(p), chat_id=c["chat"], message_id=p["post_msg"],
+                                    reply_markup=participant_kb(p))
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
         await refresh_player_card(bot, pid)
@@ -741,6 +794,9 @@ async def finish(bot, cid):
             lines.append(f"{medal(i)} <a href=\"tg://user?id={p['user']}\">{html.escape(p['name'])}</a> ({p['score']} ball){pr}")
         result = "🏆 <b>G'oliblar:</b>\n" + "\n".join(lines)
     await refresh(bot, cid)
+    if c["kind"] == "vote":
+        for p in ps:
+            await refresh_player_card(bot, p["id"])
     await bot.send_message(c["chat"], f"<b>{TITLES[c['kind']]} #{cid} yakunlandi!</b>\n\n{result}")
 
 
@@ -995,7 +1051,7 @@ async def join(m: Message, cid):
 
     if c["kind"] in ("nft", "vote"):
         try:
-            pmsg = await m.bot.send_message(c["chat"], participant_card_text(p))
+            pmsg = await m.bot.send_message(c["chat"], participant_card_text(p), reply_markup=participant_kb(p))
             q("UPDATE players SET post_msg=? WHERE id=?", pmsg.message_id, pid)
         except Exception as e:
             print("Ishtirokchi posti chiqmadi:", e)
@@ -1582,6 +1638,7 @@ async def vote(cq: CallbackQuery):
     except sqlite3.IntegrityError:
         return await cq.answer("Siz allaqachon ovoz bergansiz.", show_alert=True)
     await cq.answer("Ovoz qabul qilindi ❤️")
+    await later_player(cq.bot, p["id"])
     await later(cq.bot, c["id"])
 
 
@@ -1890,7 +1947,10 @@ async def member_left(event):
     if not ch or not ch["need_sub"]:
         return
     for c in many("SELECT c.id FROM contests c JOIN votes v ON v.contest=c.id WHERE c.chat=? AND c.active=1 AND v.voter=?", chat, uid):
+        voted = one("SELECT player FROM votes WHERE contest=? AND voter=?", c["id"], uid)
         q("DELETE FROM votes WHERE contest=? AND voter=?", c["id"], uid)
+        if voted:
+            await refresh_player_card(event.bot, voted["player"])
         await later(event.bot, c["id"])
 
 
@@ -1921,6 +1981,33 @@ async def timer(bot):
         await asyncio.sleep(20)
 
 
+backed_up = None
+last_backup_msg = 0
+
+
+async def backup(bot):
+    global backed_up, last_backup_msg
+    changes = db.total_changes
+    if not BACKUP_CHAT or changes == backed_up:
+        return
+    try:
+        msg = await bot.send_document(BACKUP_CHAT, BufferedInputFile(DB_PATH.read_bytes(), "data.db"),
+                                      disable_notification=True)
+        await bot.pin_chat_message(BACKUP_CHAT, msg.message_id, disable_notification=True)
+        old, last_backup_msg = last_backup_msg, msg.message_id
+        backed_up = changes
+        if old:
+            await bot.delete_message(BACKUP_CHAT, old)
+    except Exception as e:
+        print("Zaxira xatosi:", e)
+
+
+async def backup_loop(bot):
+    while True:
+        await asyncio.sleep(120)
+        await backup(bot)
+
+
 async def main():
     global BOT_NAME
     bot = Bot(read_token(), default=DefaultBotProperties(parse_mode="HTML"))
@@ -1930,13 +2017,20 @@ async def main():
     print(f"Bot ishlayapti: @{BOT_NAME}")
     await start_health_server()
     asyncio.create_task(timer(bot))
+    await backup(bot)
+    saver = asyncio.create_task(backup_loop(bot))
     await dp.start_polling(
         bot,
         allowed_updates=[
             "message", "channel_post", "chat_join_request", "callback_query", "chat_member",
             "message_reaction", "message_reaction_count", "pre_checkout_query"
-        ]
+        ],
+        close_bot_session=False
     )
+    # to'xtashdan oldin oxirgi zaxira
+    saver.cancel()
+    await backup(bot)
+    await bot.session.close()
 
 
 if __name__ == "__main__":
