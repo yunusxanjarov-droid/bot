@@ -1,4 +1,5 @@
 import asyncio, html, os, random, re, sqlite3, time
+from types import SimpleNamespace
 from pathlib import Path
 
 from aiohttp import web
@@ -8,12 +9,13 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
     BufferedInputFile, Message, CallbackQuery,
-    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery, ChatJoinRequest,
+    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery, ChatJoinRequest, BotCommand, BotCommandScopeChat,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 )
 
 BASE = Path(__file__).parent
-DB_PATH = BASE / "data.db"
+DB_PATH = Path(os.getenv("DB_PATH") or BASE / "data.db")
+print("Baza:", DB_PATH, "(bor)" if DB_PATH.exists() else "(YANGI, bo'sh)")
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript("""
@@ -415,7 +417,7 @@ async def lang_middleware(make_request, bot, method):
         is_admin_panel = any((x.callback_data or "").startswith(("ap:", "apanel")) for x in buttons_)
         if lang in ("cyr", "ru", "en") and not is_admin_panel:
             upd = {}
-            if getattr(method, "text", None):
+            if getattr(method, "text", None) not in (None, PICK_LANG):
                 upd["text"] = translate(method.text, lang)
             if buttons_:
                 upd["reply_markup"] = Markup(inline_keyboard=[
@@ -437,6 +439,10 @@ async def set_lang(cq: CallbackQuery):
         return
     register_user(cq.from_user)
     q("UPDATE users SET lang=? WHERE id=?", code, cq.from_user.id)
+    try:
+        await cq.bot.set_my_commands(commands(code), scope=BotCommandScopeChat(chat_id=cq.from_user.id))
+    except Exception as e:
+        print("Menyu o'rnatilmadi:", e)
     step, arg = states.pop(cq.from_user.id, (None, ""))
     msg = cq.message.model_copy(update={"from_user": cq.from_user}).as_(cq.bot)
     await proceed(msg, arg if step == "pending_start" else "")
@@ -979,6 +985,35 @@ async def join(m: Message, cid):
         await finish(m.bot, cid)
 
 
+# ---------------- MENYU ( / buyruqlari ) ----------------
+MENU_CMDS = {"profil": "link", "ref": "ref_menu", "reftop": "ref_top", "dokon": "shop",
+             "promo": "promo_use", "til": "lang_menu", "yordam": "help"}
+CMD_ORDER = ["start", "top5", "top10", "profil", "ref", "reftop", "dokon", "promo", "til", "yordam", "cancel"]
+CMD_TEXT = {
+    "uz": ["Botni ishga tushirish", "Top 5", "Top 10", "Profil va balans", "Referal havolam",
+           "Referal top", "Do'kon", "Promocode kiritish", "Tilni o'zgartirish", "Yordam", "Bekor qilish"],
+    "ru": ["Запустить бота", "Топ 5", "Топ 10", "Профиль и баланс", "Моя реферальная ссылка",
+           "Топ рефералов", "Магазин", "Ввести промокод", "Сменить язык", "Помощь", "Отмена"],
+    "en": ["Start the bot", "Top 5", "Top 10", "Profile and balance", "My referral link",
+           "Top referrers", "Shop", "Enter a promo code", "Change language", "Help", "Cancel"],
+}
+
+
+def commands(lang):
+    texts = CMD_TEXT.get(lang) or CMD_TEXT["uz"]
+    if lang == "cyr":
+        texts = [cyrillic(x) for x in texts]
+    return [BotCommand(command=c, description=d) for c, d in zip(CMD_ORDER, texts)]
+
+
+@dp.message(Command(*MENU_CMDS), F.chat.type == "private")
+async def menu_command(m: Message, command: CommandObject):
+    async def noop(*a, **k):
+        pass
+    await buttons(SimpleNamespace(from_user=m.from_user, data=MENU_CMDS[command.command.lower()],
+                                  bot=m.bot, message=m, answer=noop))
+
+
 @dp.message(Command("bekor", "cancel"), F.chat.type == "private")
 async def cancel(m: Message):
     states.pop(m.from_user.id, None)
@@ -1093,16 +1128,22 @@ async def on_comment(m: Message):
         root = m.message_thread_id or (rep.message_id if rep else None)
         t = one("SELECT channel, post FROM threads WHERE chat=? AND msg=?", m.chat.id, root)
         if not t:
+            print(f"Komment sanalmadi: xabar kanal postiga bog'lanmagan (guruh {m.chat.id})")
             return
         chat_id, msg_id = t["channel"], t["post"]
     p = one("SELECT p.id, p.contest, p.comments FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1", chat_id, msg_id)
-    if not p or p["comments"] >= MAX_COMMENTS:
+    if not p:
+        print(f"Komment sanalmadi: {msg_id}-post faol battle ishtirokchisining posti emas")
+        return
+    if p["comments"] >= MAX_COMMENTS:
         return
     try:
         q("INSERT INTO comment_votes(contest,voter,player) VALUES(?,?,?)", p["contest"], m.from_user.id, p["id"])
     except sqlite3.IntegrityError:
+        print(f"Komment sanalmadi: {m.from_user.id} bu battle'da allaqachon komment bergan")
         return
+    print(f"Komment sanaldi: +{COMMENT_PTS} ball")
     q("UPDATE players SET comments=MIN(?, comments+1) WHERE id=?", MAX_COMMENTS, p["id"])
     await later_player(m.bot, p["id"])
     await later(m.bot, p["contest"])
@@ -1863,6 +1904,7 @@ async def main():
     global BOT_NAME
     bot = Bot(read_token(), default=DefaultBotProperties(parse_mode="HTML"))
     bot.session.middleware(lang_middleware)
+    await bot.set_my_commands(commands("uz"))
     BOT_NAME = (await bot.get_me()).username
     print(f"Bot ishlayapti: @{BOT_NAME}")
     await start_health_server()
