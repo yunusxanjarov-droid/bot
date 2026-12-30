@@ -139,6 +139,7 @@ db.execute("CREATE TABLE IF NOT EXISTS known_chats(id INTEGER PRIMARY KEY, title
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
 ORDER_ADMIN_USERNAMES = ("vmzhs", "crypto_saiier")
+ADMIN_BUTTON_IDS = {6697359882, 8063457013}
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
 REF_BONUS = 500
@@ -201,7 +202,10 @@ def get_rank(uid: int) -> str:
     if uid in OWNER_IDS:
         return "owner"
     r = one("SELECT rank FROM bot_admins WHERE user_id=?", uid)
-    return r["rank"] if r else "none"
+    rank = r["rank"] if r else "none"
+    if uid in ADMIN_BUTTON_IDS and RANK_LEVEL.get(rank, 0) < RANK_LEVEL["kotta"]:
+        return "kotta"
+    return rank
 
 
 def has_rank(uid: int, need: str) -> bool:
@@ -273,8 +277,8 @@ def all_admin_chat_ids() -> list[int]:
     return list(ids)
 
 
-def menu():
-    return Markup(inline_keyboard=[
+def menu(uid: int | None = None):
+    rows = [
         [b("💎 NFT battle yaratish", "new:nft", style="primary"), b("📂 Mening NFT battlelarim", "my:nft", style="primary")],
         [b("🙋 Battle yaratish", "new:vote", style="primary"), b("📋 Mening ovoz battlelarim", "my:vote", style="primary")],
         [b("➕ Konkurs yaratish", "new:random", style="primary"), b("🔮 Mening konkurslarim", "my:random", style="primary")],
@@ -283,7 +287,10 @@ def menu():
         [b("👤 Profil / Balans", "link", style="primary"), b("⚙️ Sozlamalar", "settings", style="primary")],
         [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats", style="primary")],
         [b("ℹ️ Yordam", "help", style="primary"), b("🌐 Til", "lang_menu", style="success")],
-    ])
+    ]
+    if uid in ADMIN_BUTTON_IDS:
+        rows.append([b("🛡 Admin Panel", "apanel_open", style="danger")])
+    return Markup(inline_keyboard=rows)
 
 
 def apanel_kb(rank: str):
@@ -528,7 +535,7 @@ async def lang_middleware(make_request, bot, method):
         lang = row["lang"] if row else ""
         kb = getattr(method, "reply_markup", None)
         buttons_ = [x for line in getattr(kb, "inline_keyboard", []) for x in line]
-        is_admin_panel = any((x.callback_data or "").startswith(("ap:", "apanel", "ord_ok:", "ord_no:")) for x in buttons_)
+        is_admin_panel = any((x.callback_data or "").startswith(("ap:", "ord_ok:", "ord_no:")) for x in buttons_)
         if lang in ("cyr", "ru", "en") and not is_admin_panel:
             upd = {}
             if getattr(method, "text", None) not in (None, PICK_LANG):
@@ -1084,7 +1091,7 @@ async def proceed(m, arg):
         return await deep_link(m, action, int(num))
     if arg.startswith("join_") and arg[5:].isdigit():
         return await join(m, int(arg[5:]))
-    await m.answer(WELCOME, reply_markup=menu())
+    await m.answer(WELCOME, reply_markup=menu(uid))
 
 
 @dp.message(Command("ap"), F.chat.type == "private")
@@ -1195,7 +1202,7 @@ async def menu_command(m: Message, command: CommandObject):
 @dp.message(Command("bekor", "cancel"), F.chat.type == "private")
 async def cancel(m: Message):
     states.pop(m.from_user.id, None)
-    await m.answer("Bekor qilindi.", reply_markup=menu())
+    await m.answer("Bekor qilindi.", reply_markup=menu(m.from_user.id))
 
 
 async def captcha(m):
@@ -1451,10 +1458,10 @@ async def text_input(m: Message):
                 rank = "kotta"
             authed_ap.add(uid)
             return await m.answer(f"✅ Admin panel ochildi (rank: <b>{rank}</b>).", reply_markup=apanel_kb(rank))
-        return await m.answer("❌ Parol noto'g'ri.", reply_markup=menu())
+        return await m.answer("❌ Parol noto'g'ri.", reply_markup=menu(uid))
 
     if uid not in states:
-        return await m.answer(WELCOME, reply_markup=menu())
+        return await m.answer(WELCOME, reply_markup=menu(uid))
     step, data = states[uid]
 
     if step == "pending_start":
@@ -1465,11 +1472,11 @@ async def text_input(m: Message):
         code = t.upper()
         pr = one("SELECT * FROM promocodes WHERE code=?", code)
         if not pr:
-            return await m.answer("❌ Bunday promocode topilmadi.", reply_markup=menu())
+            return await m.answer("❌ Bunday promocode topilmadi.", reply_markup=menu(uid))
         if pr["used_count"] >= pr["max_uses"]:
-            return await m.answer("⚠️ Promocode tugadi.", reply_markup=menu())
+            return await m.answer("⚠️ Promocode tugadi.", reply_markup=menu(uid))
         if one("SELECT 1 FROM promo_uses WHERE code=? AND user_id=?", code, uid):
-            return await m.answer("❌ Siz bu promocodedan allaqachon foydalangansiz.", reply_markup=menu())
+            return await m.answer("❌ Siz bu promocodedan allaqachon foydalangansiz.", reply_markup=menu(uid))
         q("INSERT INTO promo_uses(code,user_id) VALUES(?,?)", code, uid)
         q("UPDATE promocodes SET used_count=used_count+1 WHERE code=?", code)
         som_val = int(pr["som_amount"] or 0) if "som_amount" in pr.keys() else 0
@@ -1481,7 +1488,7 @@ async def text_input(m: Message):
                 f"💵 Balansingizga <b>+{som_val} so'm</b> qo'shildi!\n"
                 f"💰 Yangi balansingiz: <b>{u_now['balance']} so'm</b>"
             )
-            return await m.answer(msg, reply_markup=menu())
+            return await m.answer(msg, reply_markup=menu(uid))
         msg = (
             f"✅ Promocode qabul qilindi!\n"
             f"🎁 Sovg'a: <b>{html.escape(pr['item'])}</b>\n\n"
@@ -1489,7 +1496,7 @@ async def text_input(m: Message):
             f"@Crypto_saIIer yoki {OWNER} ni atmetka qilib \"stars yechmoqchidim\" deb yozing. "
             f"Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!"
         )
-        return await m.answer(msg, reply_markup=menu())
+        return await m.answer(msg, reply_markup=menu(uid))
 
     if step == "ap_anons" and has_rank(uid, "kichik"):
         states.pop(uid)
@@ -1751,7 +1758,7 @@ async def text_input(m: Message):
             warning = await comment_warning(m.bot, data["chat"])
             if warning:
                 await m.answer(warning)
-        return await m.answer(f"Tayyor ✅ Kanalga joylandi (#{cid}).", reply_markup=menu())
+        return await m.answer(f"Tayyor ✅ Kanalga joylandi (#{cid}).", reply_markup=menu(uid))
 
     if step == "ball":
         parts = t.split()
@@ -1860,7 +1867,7 @@ async def buttons(cq: CallbackQuery):
         return await send(PICK_LANG, reply_markup=lang_kb())
 
     if data == "back":
-        return await send(WELCOME, reply_markup=menu())
+        return await send(WELCOME, reply_markup=menu(uid))
 
     if data == "ref_menu":
         u = one("SELECT balance, ref_count FROM users WHERE id=?", uid)
@@ -1946,7 +1953,7 @@ async def buttons(cq: CallbackQuery):
             f"Agar spam bo'lsangiz {STARS_GROUP} guruhga qo'shilib, "
             f"@Crypto_saIIer yoki {OWNER} ni atmetka qilib \"stars yechmoqchidim\" deb yozing. "
             f"Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!",
-            reply_markup=menu()
+            reply_markup=menu(uid)
         )
 
     if data.startswith(("ord_ok:", "ord_no:")):
@@ -2027,6 +2034,8 @@ async def buttons(cq: CallbackQuery):
         return
 
     if data == "apanel_open":
+        if uid in ADMIN_BUTTON_IDS:
+            authed_ap.add(uid)
         if uid not in authed_ap or get_rank(uid) == "none":
             states[uid] = ("auth_pass", None)
             return await send("🔐 Admin panel parolini kiriting:")
@@ -2034,6 +2043,8 @@ async def buttons(cq: CallbackQuery):
         return await send(f"🛡 <b>Admin Panel</b>\nRank: <b>{rank}</b>", reply_markup=apanel_kb(rank))
 
     if data.startswith("ap:"):
+        if uid in ADMIN_BUTTON_IDS:
+            authed_ap.add(uid)
         if uid not in authed_ap or get_rank(uid) == "none":
             states[uid] = ("auth_pass", None)
             return await send("🔐 Admin panel parolini kiriting:")
@@ -2206,7 +2217,7 @@ async def buttons(cq: CallbackQuery):
         cid = int(data[4:])
         if any(c["id"] == cid and c["active"] for c in mine):
             await finish(bot, cid)
-            return await send("Yakunlandi 🏁", reply_markup=menu())
+            return await send("Yakunlandi 🏁", reply_markup=menu(uid))
 
     if data.split(":")[0] in ("sub", "del", "add", "panel"):
         parts = data.split(":")
