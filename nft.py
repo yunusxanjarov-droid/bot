@@ -6,7 +6,8 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
-    BufferedInputFile, Message, CallbackQuery, MessageReactionUpdated, PreCheckoutQuery,
+    BufferedInputFile, Message, CallbackQuery,
+    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 )
 
@@ -74,8 +75,9 @@ states = {}
 authed_ap = set()
 BOT_NAME = ""
 TITLES = {"nft": "💎 NFT BATTLE", "vote": "🙋 OVOZLI BATTLE", "random": "🎁 RANDOM KONKURS"}
-OWNER = "@Xanjarovvv707"
-ADMINS = "@Xanjarovvv707, @Crypto_saIIer"
+OWNER = "@Vmzhs"
+ADMINS = "@Vmzhs, @Crypto_saIIer"
+STARS_GROUP = "@stars_yechish"
 
 REACTION_PTS = 1
 COMMENT_PTS = 1
@@ -146,6 +148,7 @@ def menu():
         [b("💎 NFT battle yaratish", "new:nft", style="primary"), b("📂 Mening NFT battlelarim", "my:nft")],
         [b("🙋 Battle yaratish", "new:vote", style="primary"), b("📋 Mening ovoz battlelarim", "my:vote")],
         [b("➕ Konkurs yaratish", "new:random", style="primary"), b("🔮 Mening konkurslarim", "my:random")],
+        [b("🔗 Referal", "ref_menu", style="success"), b("🏆 Ref Top", "ref_top")],
         [b("🏪 Do'kon", "shop", style="success"), b("🎟 Promocode", "promo_use")],
         [b("👤 Profil / Balans", "link"), b("⚙️ Sozlamalar", "settings")],
         [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats")],
@@ -158,9 +161,10 @@ def apanel_kb(rank: str):
     rows = [
         [b("📊 Statistika", "ap:stats"), b("📣 Anons", "ap:anons")],
         [b("➕ Ball qo'shish", "ap:pt_add"), b("➖ Ball ayirish", "ap:pt_sub")],
+        [b("💵 Balans +/-", "ap:bal_edit"), b("✏️ Ref tahrir", "ap:ref_edit")],
         [b("🏆 Top 5", "ap:top:5"), b("🥇 Top 10", "ap:top:10")],
-        [b("👥 Referal Top", "ap:reftop"), b("✏️ Ref tahrir", "ap:ref_edit")],
-        [b("🏷 Chegirma", "ap:disc"), b("🎟 Promo yaratish", "ap:promo_new")],
+        [b("👥 Referal Top", "ap:reftop"), b("🏷 Chegirma", "ap:disc")],
+        [b("🎟 Promo yaratish", "ap:promo_new")],
     ]
     if lvl >= 2:
         rows.append([b("🚪 Kirish kanallari", "ap:gates"), b("📋 Faol konkurslar", "ap:contests")])
@@ -237,7 +241,7 @@ def parse_dhm(raw: str):
         return None
     d, h, m = map(int, parts)
     total = d * 86400 + h * 3600 + m * 60
-    if total > 30 * 86400:
+    if total > 365 * 86400:
         return None
     return total
 
@@ -440,7 +444,7 @@ async def later(bot, cid):
     if cid in pending:
         return
     pending.add(cid)
-    await asyncio.sleep(1.5)
+    await asyncio.sleep(1.2)
     pending.discard(cid)
     await refresh(bot, cid)
 
@@ -449,7 +453,7 @@ async def later_player(bot, pid):
     if pid in pending_players:
         return
     pending_players.add(pid)
-    await asyncio.sleep(1.0)
+    await asyncio.sleep(0.8)
     pending_players.discard(pid)
     await refresh_player_card(bot, pid)
 
@@ -513,7 +517,7 @@ def gates_markup(missing):
 
 def register_user(user, ref_id=None):
     uid = user.id
-    uname = user.username or ""
+    uname = (user.username or "").lower()
     existing = one("SELECT * FROM users WHERE id=?", uid)
     if not existing:
         valid_ref = ref_id if (ref_id and ref_id != uid and one("SELECT 1 FROM users WHERE id=?", ref_id)) else None
@@ -530,13 +534,14 @@ async def claim_referral_if_ready(bot, uid: int):
     if await check_bot_gates(bot, uid):
         return
     ref_id = u["ref"]
-    q("UPDATE users SET ref_claimed=1 WHERE id=? AND ref_claimed=0", uid)
-    q("UPDATE users SET balance=balance+?, ref_count=ref_count+1 WHERE id=?", REF_BONUS, ref_id)
-    try:
-        who = f"@{u['username']}" if u["username"] else html.escape(u["name"])
-        await bot.send_message(ref_id, f"🎉 Yangi tasdiqlangan referal ({who})! Balansingizga +{REF_BONUS} so'm qo'shildi.")
-    except Exception:
-        pass
+    upd = q("UPDATE users SET ref_claimed=1 WHERE id=? AND ref_claimed=0", uid)
+    if upd.rowcount:
+        q("UPDATE users SET balance=balance+?, ref_count=ref_count+1 WHERE id=?", REF_BONUS, ref_id)
+        try:
+            who = f"@{u['username']}" if u["username"] else html.escape(u["name"])
+            await bot.send_message(ref_id, f"🎉 Yangi tasdiqlangan referal ({who})! Balansingizga +{REF_BONUS} so'm qo'shildi.")
+        except Exception:
+            pass
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -712,16 +717,50 @@ async def on_reaction(event: MessageReactionUpdated):
         await later(event.bot, p["contest"])
 
 
+@dp.message_reaction_count()
+async def on_reaction_count(event: MessageReactionCountUpdated):
+    p = one("SELECT p.id, p.contest, p.reactions, p.stars FROM players p JOIN contests c ON c.id=p.contest "
+            "WHERE c.chat=? AND p.post_msg=? AND c.active=1", event.chat.id, event.message_id)
+    if not p:
+        return
+    reg, paid = 0, 0
+    for item in (event.reactions or []):
+        rtype = getattr(getattr(item, "type", None), "type", None)
+        cnt = int(getattr(item, "total_count", 0) or 0)
+        if rtype == "paid":
+            paid += cnt
+        else:
+            reg += cnt
+    reg_capped = min(MAX_REACTIONS, reg)
+    changed = False
+    if reg_capped != p["reactions"]:
+        q("UPDATE players SET reactions=? WHERE id=?", reg_capped, p["id"])
+        changed = True
+    if paid > 0 and paid != p["stars"]:
+        q("UPDATE players SET stars=? WHERE id=?", paid, p["id"])
+        changed = True
+    if changed:
+        await later_player(event.bot, p["id"])
+        await later(event.bot, p["contest"])
+
+
 @dp.message(F.chat.type.in_({"group", "supergroup"}), F.reply_to_message)
 async def on_comment(m: Message):
     if not m.from_user:
         return
     rep = m.reply_to_message
-    if not rep or not rep.forward_from_chat or not rep.forward_from_message_id:
+    msg_id = None
+    chat_id = None
+    if rep.forward_from_chat and rep.forward_from_message_id:
+        chat_id = rep.forward_from_chat.id
+        msg_id = rep.forward_from_message_id
+    elif getattr(rep, "sender_chat", None) and rep.message_id:
+        chat_id = m.chat.id
+        msg_id = rep.message_id
+    if not chat_id or not msg_id:
         return
     p = one("SELECT p.id, p.contest, p.comments FROM players p JOIN contests c ON c.id=p.contest "
-            "WHERE c.chat=? AND p.post_msg=? AND c.active=1",
-            rep.forward_from_chat.id, rep.forward_from_message_id)
+            "WHERE c.chat=? AND p.post_msg=? AND c.active=1", chat_id, msg_id)
     if not p or p["comments"] >= MAX_COMMENTS:
         return
     try:
@@ -820,6 +859,14 @@ async def ask_next(m, uid, kind, chat):
     await m.answer("Sovrin nima? (yo'q bo'lsa - yozing)")
 
 
+def resolve_user(target: str):
+    t = target.strip()
+    if t.isdigit():
+        return one("SELECT * FROM users WHERE id=?", int(t))
+    uname = t.lstrip("@").lower()
+    return one("SELECT * FROM users WHERE LOWER(username)=?", uname)
+
+
 @dp.message(F.chat.type == "private", F.text | F.forward_origin)
 async def text_input(m: Message):
     uid = m.from_user.id
@@ -858,7 +905,9 @@ async def text_input(m: Message):
         msg = (
             f"✅ Promocode qabul qilindi!\n"
             f"🎁 Sovg'a: <b>{html.escape(pr['item'])}</b>\n\n"
-            f"Sovg'ani olish uchun @Crypto_saIIer yoki @Xanjarovvv707 ga yozing."
+            f"Agar spam bo'lsangiz {STARS_GROUP} guruhga qo'shilib, "
+            f"@Crypto_saIIer yoki {OWNER} ni atmetka qilib \"stars yechmoqchidim\" deb yozing. "
+            f"Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!"
         )
         return await m.answer(msg, reply_markup=menu())
 
@@ -891,19 +940,42 @@ async def text_input(m: Message):
         await refresh(m.bot, cid)
         return await m.answer(f"✅ Ball o'zgartirildi ({delta:+d}).", reply_markup=apanel_kb(get_rank(uid)))
 
+    if step == "ap_bal_edit" and has_rank(uid, "kichik"):
+        states.pop(uid)
+        parts = t.split()
+        if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+            return await m.answer("Format: <code>@username summa</code>", reply_markup=apanel_kb(get_rank(uid)))
+        target = resolve_user(parts[0])
+        if not target:
+            return await m.answer("❌ Foydalanuvchi topilmadi.", reply_markup=apanel_kb(get_rank(uid)))
+        delta = int(parts[1])
+        q("UPDATE users SET balance=MAX(0, balance+?) WHERE id=?", delta, target["id"])
+        u_now = one("SELECT balance FROM users WHERE id=?", target["id"])
+        return await m.answer(
+            f"✅ Balans yangilandi ({delta:+d} so'm). Yangi balans: <b>{u_now['balance']} so'm</b>",
+            reply_markup=apanel_kb(get_rank(uid))
+        )
+
     if step == "ap_ref_edit" and has_rank(uid, "kichik"):
         states.pop(uid)
         parts = t.split()
-        if len(parts) < 2 or not parts[0].isdigit() or not parts[1].lstrip("-").isdigit():
-            return await m.answer("Format: <code>user_id ref_delta [balans_delta]</code>", reply_markup=apanel_kb(get_rank(uid)))
-        target_uid = int(parts[0])
+        if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+            return await m.answer("Format: <code>@username ref_delta [balans_delta]</code>", reply_markup=apanel_kb(get_rank(uid)))
+        target = resolve_user(parts[0])
+        if not target:
+            return await m.answer("❌ Foydalanuvchi topilmadi.", reply_markup=apanel_kb(get_rank(uid)))
         ref_delta = int(parts[1])
         bal_delta = int(parts[2]) if len(parts) >= 3 and parts[2].lstrip("-").isdigit() else 0
-        if not one("SELECT 1 FROM users WHERE id=?", target_uid):
-            return await m.answer("Foydalanuvchi topilmadi.", reply_markup=apanel_kb(get_rank(uid)))
         q("UPDATE users SET ref_count=MAX(0, ref_count+?), balance=MAX(0, balance+?) WHERE id=?",
-          ref_delta, bal_delta, target_uid)
+          ref_delta, bal_delta, target["id"])
         return await m.answer(f"✅ Referal yangilandi ({ref_delta:+d}).", reply_markup=apanel_kb(get_rank(uid)))
+
+    if step == "ap_disc_custom" and has_rank(uid, "kichik"):
+        if not t.isdigit() or not 0 <= int(t) <= 100:
+            return await m.answer("0 dan 100 gacha foiz kiriting.")
+        pct = int(t)
+        states[uid] = ("ap_disc_dur", {"code": data, "pct": pct})
+        return await m.answer("Chegirma muddatini kiriting (<code>kun:soat:minut</code>, 0:0:0 = cheksiz):")
 
     if step == "ap_disc_dur" and has_rank(uid, "kichik"):
         states.pop(uid)
@@ -914,6 +986,10 @@ async def text_input(m: Message):
         q("INSERT OR REPLACE INTO shop_discounts(code,percent,expires) VALUES(?,?,?)",
           data["code"], data["pct"], expires)
         return await m.answer(f"✅ Chegirma saqlandi: {data['pct']}%.", reply_markup=apanel_kb(get_rank(uid)))
+
+    if step == "ap_promo_custom_item" and has_rank(uid, "kichik"):
+        states[uid] = ("ap_promo_new", t[:120])
+        return await m.answer(f"Sovg'a: <b>{html.escape(t[:120])}</b>\nYuboring: <code>KOD limit</code> (masalan: GIFT10 5)")
 
     if step == "ap_promo_new" and has_rank(uid, "kichik"):
         states.pop(uid)
@@ -1105,6 +1181,21 @@ async def buttons(cq: CallbackQuery):
     if data == "back":
         return await send(WELCOME, reply_markup=menu())
 
+    if data == "ref_menu":
+        u = one("SELECT balance, ref_count FROM users WHERE id=?", uid)
+        bal = u["balance"] if u else 0
+        rc = u["ref_count"] if u else 0
+        text = (
+            f"🔗 <b>Referal menyu</b>\n"
+            f"👥 Taklif qilinganlar: <b>{rc} ta</b>\n"
+            f"💰 Yig'ilgan summa: <b>{bal} so'm</b> (+{REF_BONUS} so'm/referal)\n\n"
+            f"Havola:\nhttps://t.me/{BOT_NAME}?start=ref_{uid}"
+        )
+        return await send(text, reply_markup=back([b("🏆 Ref Top", "ref_top")]), disable_web_page_preview=True)
+
+    if data == "ref_top":
+        return await send(ref_top_text(10), reply_markup=back())
+
     if data == "promo_use":
         states[uid] = ("promo_use", None)
         return await send("🎟 Promocode ni kiriting:")
@@ -1128,7 +1219,7 @@ async def buttons(cq: CallbackQuery):
         if code not in SHOP_ITEMS:
             return await send("Mahsulot topilmadi.")
         item_name, _ = SHOP_ITEMS[code]
-        price, pct = item_price(code)
+        price, _ = item_price(code)
         u = one("SELECT balance FROM users WHERE id=?", uid)
         bal = u["balance"] if u else 0
         if bal < price:
@@ -1140,7 +1231,13 @@ async def buttons(cq: CallbackQuery):
                 await bot.send_message(oid, f"🛒 Buyurtma: <code>{uid}</code> — <b>{item_name}</b> ({price} so'm)")
             except Exception:
                 pass
-        return await send(f"✅ Xarid qilindi: <b>{item_name}</b> (-{price} so'm).", reply_markup=menu())
+        return await send(
+            f"✅ Xarid qilindi: <b>{item_name}</b> (-{price} so'm).\n\n"
+            f"Agar spam bo'lsangiz {STARS_GROUP} guruhga qo'shilib, "
+            f"@Crypto_saIIer yoki {OWNER} ni atmetka qilib \"stars yechmoqchidim\" deb yozing. "
+            f"Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!",
+            reply_markup=menu()
+        )
 
     if data == "apanel_open":
         if uid not in authed_ap or get_rank(uid) == "none":
@@ -1169,11 +1266,14 @@ async def buttons(cq: CallbackQuery):
         if sub == "pt_sub" and has_rank(uid, "kichik"):
             states[uid] = ("ap_pts", "sub")
             return await send("Yuboring: <code>konkurs_id orin ball</code>")
+        if sub == "bal_edit" and has_rank(uid, "kichik"):
+            states[uid] = ("ap_bal_edit", None)
+            return await send("Yuboring: <code>@username +1000</code> yoki <code>@username -500</code>")
         if sub == "reftop" and has_rank(uid, "kichik"):
             return await send(ref_top_text(10), reply_markup=apanel_kb(rank))
         if sub == "ref_edit" and has_rank(uid, "kichik"):
             states[uid] = ("ap_ref_edit", None)
-            return await send(ref_top_text(10) + "\n\nYuboring: <code>user_id ref_delta [balans_delta]</code>")
+            return await send(ref_top_text(10) + "\n\nYuboring: <code>@username ref_delta [balans_delta]</code>")
         if sub == "disc" and has_rank(uid, "kichik"):
             kb = Markup(inline_keyboard=[
                 [b("🧸 15 stars ayiqcha", "ap:disc_p:bear15")],
@@ -1185,9 +1285,13 @@ async def buttons(cq: CallbackQuery):
             code = parts[2]
             kb = Markup(inline_keyboard=[
                 [b("10%", f"ap:disc_d:{code}:10"), b("20%", f"ap:disc_d:{code}:20"), b("30%", f"ap:disc_d:{code}:30")],
-                [b("50%", f"ap:disc_d:{code}:50"), b("0% (bekor)", f"ap:disc_d:{code}:0")],
+                [b("50%", f"ap:disc_d:{code}:50"), b("70%", f"ap:disc_d:{code}:70"), b("0% (bekor)", f"ap:disc_d:{code}:0")],
+                [b("✍️ Qo'lda %", f"ap:disc_c:{code}")],
             ])
-            return await send("Chegirma foizini tanlang:", reply_markup=kb)
+            return await send("Chegirma foizini tanlang yoki qo'lda kiriting:", reply_markup=kb)
+        if sub == "disc_c" and has_rank(uid, "kichik"):
+            states[uid] = ("ap_disc_custom", parts[2])
+            return await send("Chegirma foizini kiriting (0–100):")
         if sub == "disc_d" and has_rank(uid, "kichik"):
             code, pct = parts[2], int(parts[3])
             states[uid] = ("ap_disc_dur", {"code": code, "pct": pct})
@@ -1196,8 +1300,12 @@ async def buttons(cq: CallbackQuery):
             kb = Markup(inline_keyboard=[
                 [b("🧸 15 stars ayiqcha", "ap:promo_i:bear15")],
                 [b("⭐ 50 stars", "ap:promo_i:stars50")],
+                [b("✍️ Boshqa narsa (qo'lda yozish)", "ap:promo_custom")],
             ])
-            return await send("Promocode uchun sovg'ani tanlang:", reply_markup=kb)
+            return await send("Promocode uchun sovg'ani tanlang yoki o'zingiz yozing:", reply_markup=kb)
+        if sub == "promo_custom" and has_rank(uid, "kichik"):
+            states[uid] = ("ap_promo_custom_item", None)
+            return await send("Bermoqchi bo'lgan sovg'ani yozing:")
         if sub == "promo_i" and has_rank(uid, "kichik"):
             item_name = SHOP_ITEMS[parts[2]][0]
             states[uid] = ("ap_promo_new", item_name)
@@ -1361,7 +1469,10 @@ async def main():
     asyncio.create_task(timer(bot))
     await dp.start_polling(
         bot,
-        allowed_updates=["message", "channel_post", "callback_query", "chat_member", "message_reaction", "pre_checkout_query"]
+        allowed_updates=[
+            "message", "channel_post", "callback_query", "chat_member",
+            "message_reaction", "message_reaction_count", "pre_checkout_query"
+        ]
     )
 
 
