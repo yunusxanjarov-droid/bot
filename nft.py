@@ -126,9 +126,14 @@ try:
     db.execute("ALTER TABLE users ADD COLUMN last_seen INTEGER DEFAULT 0")
 except sqlite3.OperationalError:
     pass
+try:
+    db.execute("ALTER TABLE shop_orders ADD COLUMN status TEXT DEFAULT 'pending'")
+except sqlite3.OperationalError:
+    pass
 
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
+ORDER_ADMIN_USERNAMES = ("vmzhs", "crypto_saiier")
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
 REF_BONUS = 500
@@ -193,6 +198,25 @@ def has_rank(uid: int, need: str) -> bool:
 def is_banned(uid: int) -> bool:
     r = one("SELECT banned FROM users WHERE id=?", uid)
     return bool(r and r["banned"])
+
+
+def get_order_admins() -> set[int]:
+    ids = set(OWNER_IDS)
+    placeholders = ",".join("?" for _ in ORDER_ADMIN_USERNAMES)
+    for row in many(f"SELECT id FROM users WHERE LOWER(username) IN ({placeholders})", *ORDER_ADMIN_USERNAMES):
+        ids.add(int(row["id"]))
+    return ids
+
+
+async def fetch_username(bot, uid: int) -> str:
+    try:
+        ch = await bot.get_chat(uid)
+        uname = (ch.username or "").lstrip("@").lower()
+        q("UPDATE users SET username=? WHERE id=?", uname, uid)
+        return uname
+    except Exception:
+        row = one("SELECT username FROM users WHERE id=?", uid)
+        return (row["username"] or "").lstrip("@").lower() if row else ""
 
 
 def get_discount(code: str) -> int:
@@ -467,7 +491,7 @@ async def lang_middleware(make_request, bot, method):
         lang = row["lang"] if row else ""
         kb = getattr(method, "reply_markup", None)
         buttons_ = [x for line in getattr(kb, "inline_keyboard", []) for x in line]
-        is_admin_panel = any((x.callback_data or "").startswith(("ap:", "apanel")) for x in buttons_)
+        is_admin_panel = any((x.callback_data or "").startswith(("ap:", "apanel", "ord_ok:", "ord_no:")) for x in buttons_)
         if lang in ("cyr", "ru", "en") and not is_admin_panel:
             upd = {}
             if getattr(method, "text", None) not in (None, PICK_LANG):
@@ -641,11 +665,9 @@ def post(cid):
 
 
 def ref_top_text(limit: int = 10) -> str:
-    # havola orqali kirgan har bir odam sanaladi; pul esa obunadan keyin beriladi
     rows = many(
-        "SELECT id, name, username, balance, "
-        "MAX(ref_count, (SELECT COUNT(*) FROM users f WHERE f.ref=users.id)) AS ref_count "
-        "FROM users WHERE ref_count > 0 OR id IN (SELECT ref FROM users WHERE ref IS NOT NULL) "
+        "SELECT id, name, username, balance, ref_count "
+        "FROM users WHERE ref_count > 0 "
         "ORDER BY ref_count DESC, id ASC LIMIT ?",
         limit
     )
@@ -846,6 +868,8 @@ ASK_FORWARD = ("Endi o'sha yopiq kanaldan bitta postni shu yerga forward qiling.
 @dp.chat_join_request()
 async def on_join_request(req: ChatJoinRequest):
     q("INSERT OR IGNORE INTO join_requests VALUES(?,?)", req.chat.id, req.from_user.id)
+    if one("SELECT 1 FROM bot_gates WHERE chat_id=? AND active=1", req.chat.id):
+        await claim_referral_if_ready(req.bot, req.from_user.id)
 
 
 async def check_bot_gates(bot, uid: int):
@@ -919,9 +943,12 @@ async def claim_referral_if_ready(bot, uid: int):
     if not u or not u["ref"] or u["ref_claimed"]:
         return
 
-    # Faol majburiy kanallar bo'lsa, foydalanuvchi ularning barchasiga a'zo bo'lishi kerak.
-    # Faol majburiy kanal umuman bo'lmasa, referral darhol tasdiqlanadi.
-    if await missing_gates(bot, uid, strict=True):
+    # Zayavka (join request) yuborganlar ham o'tadi (strict=False);
+    # xato bergan (bot admin bo'lmagan) kanallar referalni to'xtatib qo'ymaydi.
+    missing = await missing_gates(bot, uid, strict=False)
+    real_missing = [g for g in missing if not (isinstance(g, dict) and g.get("error"))]
+    if real_missing:
+        print(f"Referal kutilmoqda (uid={uid}, missing={[g['chat_id'] for g in real_missing]})")
         return
 
     ref_id = int(u["ref"])
@@ -968,7 +995,7 @@ async def gate_middleware(handler, event, data):
         return await handler(event, data)
     if isinstance(event, CallbackQuery):
         cd = event.data or ""
-        free = cd == "check_gates" or cd.startswith(("lang:", "vote:", "cap:", "ap:", "apanel"))
+        free = cd == "check_gates" or cd.startswith(("lang:", "vote:", "cap:", "ap:", "apanel", "ord_ok:", "ord_no:"))
     else:
         first = ((event.text or "").split() or [""])[0].split("@")[0]
         free = first in ("/start", "/ap") or states.get(uid, ("",))[0] == "auth_pass"
@@ -1453,16 +1480,29 @@ async def text_input(m: Message):
     if step == "ap_ref_edit" and has_rank(uid, "kichik"):
         states.pop(uid)
         parts = t.split()
-        if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
-            return await m.answer("Format: <code>@username ref_delta [balans_delta]</code>", reply_markup=apanel_kb(get_rank(uid)))
+        if len(parts) < 2 or not parts[1].lstrip("+-").isdigit():
+            return await m.answer("Format: <code>@username soni [balans_delta]</code> (masalan: <code>@user 3</code> yoki <code>@user -3</code>)", reply_markup=apanel_kb(get_rank(uid)))
         target = resolve_user(parts[0])
         if not target:
             return await m.answer("❌ Foydalanuvchi topilmadi.", reply_markup=apanel_kb(get_rank(uid)))
-        ref_delta = int(parts[1])
-        bal_delta = int(parts[2]) if len(parts) >= 3 and parts[2].lstrip("-").isdigit() else 0
+        raw_num = parts[1]
+        if raw_num.startswith(("+", "-")):
+            ref_delta = int(raw_num)
+        elif data == "sub":
+            ref_delta = -abs(int(raw_num))
+        else:
+            ref_delta = abs(int(raw_num))
+        bal_delta = 0
+        if len(parts) >= 3 and parts[2].lstrip("+-").isdigit():
+            bal_delta = int(parts[2])
         q("UPDATE users SET ref_count=MAX(0, ref_count+?), balance=MAX(0, balance+?) WHERE id=?",
           ref_delta, bal_delta, target["id"])
-        return await m.answer(f"✅ Referal yangilandi ({ref_delta:+d}).", reply_markup=apanel_kb(get_rank(uid)))
+        u_now = one("SELECT ref_count, balance FROM users WHERE id=?", target["id"])
+        return await m.answer(
+            f"✅ Referal yangilandi ({ref_delta:+d}).\n"
+            f"Yangi ref: <b>{u_now['ref_count']} ta</b> | Balans: <b>{u_now['balance']} so'm</b>",
+            reply_markup=apanel_kb(get_rank(uid))
+        )
 
     if step == "ap_disc_custom" and has_rank(uid, "kichik"):
         if not t.isdigit() or not 0 <= int(t) <= 100:
@@ -1772,12 +1812,28 @@ async def buttons(cq: CallbackQuery):
             return await send("Narx o'zgardi, qaytadan tanlang.", reply_markup=back())
         if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", price, uid, price).rowcount:
             return
-        q("INSERT INTO shop_orders(user_id,item,price,created) VALUES(?,?,?,?)", uid, item_name, price, int(time.time()))
-        for oid in OWNER_IDS:
+        order_id = q(
+            "INSERT INTO shop_orders(user_id,item,price,created,status) VALUES(?,?,?,?,'pending')",
+            uid, item_name, price, int(time.time())
+        ).lastrowid
+        uname = await fetch_username(bot, uid)
+        buyer_label = f"@{uname}" if uname else f"username yo'q (TG-ID: <code>{uid}</code>)"
+        order_kb = Markup(inline_keyboard=[[
+            b("✅ Ha", f"ord_ok:{order_id}", style="success"),
+            b("❌ Yo'q", f"ord_no:{order_id}", style="danger"),
+        ]])
+        order_text = (
+            f"🛒 <b>Yangi zakaz keldi! (#{order_id})</b>\n\n"
+            f"👤 Xaridor: {buyer_label}\n"
+            f"🎁 Mahsulot: <b>{html.escape(item_name)}</b>\n"
+            f"💰 Narxi: <b>{price} so'm</b>\n\n"
+            f"Tasdiqlaysizmi?"
+        )
+        for oid in get_order_admins():
             try:
-                await bot.send_message(oid, f"🛒 Buyurtma: <code>{uid}</code> — <b>{item_name}</b> ({price} so'm)")
-            except Exception:
-                pass
+                await bot.send_message(oid, order_text, reply_markup=order_kb)
+            except Exception as e:
+                print(f"Zakaz xabari yuborilmadi ({oid}): {e}")
         return await send(
             f"✅ Xarid qilindi: <b>{item_name}</b> (-{price} so'm).\n\n"
             f"Agar spam bo'lsangiz {STARS_GROUP} guruhga qo'shilib, "
@@ -1785,6 +1841,83 @@ async def buttons(cq: CallbackQuery):
             f"Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!",
             reply_markup=menu()
         )
+
+    if data.startswith(("ord_ok:", "ord_no:")):
+        if uid not in get_order_admins() and not has_rank(uid, "kotta"):
+            return await send("⛔ Bu tugma faqat zakaz adminlari uchun.")
+        is_ok = data.startswith("ord_ok:")
+        order_id = int(data.split(":")[1])
+        ord_row = one("SELECT * FROM shop_orders WHERE id=?", order_id)
+        if not ord_row:
+            return await send("❌ Zakaz topilmadi.")
+        if (ord_row["status"] or "pending") != "pending":
+            try:
+                await cq.message.edit_reply_markup(reply_markup=None)
+            except Exception:
+                pass
+            return await send(f"ℹ️ Zakaz #{order_id} allaqachon ko'rib chiqilgan ({ord_row['status']}).")
+        new_status = "approved" if is_ok else "rejected"
+        if not q("UPDATE shop_orders SET status=? WHERE id=? AND COALESCE(status,'pending')='pending'", new_status, order_id).rowcount:
+            return
+        try:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            pass
+        buyer_id = int(ord_row["user_id"])
+        uname = await fetch_username(bot, buyer_id)
+        if is_ok:
+            if uname:
+                res_text = (
+                    f"✅ <b>Zakaz #{order_id} tasdiqlandi!</b>\n\n"
+                    f"👤 Xaridor: @{uname} (TG-ID: <code>{buyer_id}</code>)\n"
+                    f"🎁 Mahsulot: <b>{html.escape(ord_row['item'])}</b>\n"
+                    f"💰 Narxi: <b>{ord_row['price']} so'm</b>"
+                )
+                try:
+                    await bot.send_message(
+                        buyer_id,
+                        f"✅ Zakazingiz (#{order_id} — <b>{html.escape(ord_row['item'])}</b>) tasdiqlandi! "
+                        f"Adminlar tez orada siz bilan bog'lanishadi."
+                    )
+                except Exception as e:
+                    print("Xaridorga xabar yuborilmadi:", e)
+            else:
+                res_text = (
+                    f"✅ <b>Zakaz #{order_id} tasdiqlandi!</b>\n\n"
+                    f"👤 Xaridor: username yo'q (TG-ID: <code>{buyer_id}</code>)\n"
+                    f"🎁 Mahsulot: <b>{html.escape(ord_row['item'])}</b>\n"
+                    f"💰 Narxi: <b>{ord_row['price']} so'm</b>\n\n"
+                    f"⚠️ Xaridorda username yo'q — bot unga ogohlantirish yubordi."
+                )
+                try:
+                    await bot.send_message(
+                        buyer_id,
+                        "⚠️ Iltimos, username qo'ying, bo'lmasa adminlar sizga bog'lana olmaydi va sovg'a bera olmaydi!"
+                    )
+                except Exception as e:
+                    print("Xaridorga username ogohlantirishi yuborilmadi:", e)
+        else:
+            q("UPDATE users SET balance=balance+? WHERE id=?", ord_row["price"], buyer_id)
+            buyer_label = f"@{uname}" if uname else "username yo'q"
+            res_text = (
+                f"❌ <b>Zakaz #{order_id} rad etildi!</b>\n\n"
+                f"👤 Xaridor: {buyer_label} (TG-ID: <code>{buyer_id}</code>)\n"
+                f"🎁 Mahsulot: <b>{html.escape(ord_row['item'])}</b>\n"
+                f"💰 Narxi: <b>{ord_row['price']} so'm</b> (balansga qaytarildi)"
+            )
+            try:
+                await bot.send_message(
+                    buyer_id,
+                    f"❌ Zakazingiz (#{order_id} — <b>{html.escape(ord_row['item'])}</b>) rad etildi. "
+                    f"{ord_row['price']} so'm balansingizga qaytarildi."
+                )
+            except Exception as e:
+                print("Xaridorga rad xabari yuborilmadi:", e)
+        try:
+            await cq.message.edit_text(res_text)
+        except Exception:
+            await send(res_text)
+        return
 
     if data == "apanel_open":
         if uid not in authed_ap or get_rank(uid) == "none":
@@ -1803,7 +1936,7 @@ async def buttons(cq: CallbackQuery):
         if sub == "stats":
             return await send(
                 f"📊 <b>Statistika</b>\n{stats_text()}\n"
-                f"💎 Faol NFT: {count('contests WHERE active=1 AND kind=\"nft\"')}\n"
+                f"💎 Faol NFT: {count('contests WHERE active=1 AND kind=?', 'nft')}\n"
                 f"🛒 Buyurtmalar: {count('shop_orders')}\n👮 Adminlar: {count('bot_admins')}",
                 reply_markup=apanel_kb(rank)
             )
@@ -1819,8 +1952,19 @@ async def buttons(cq: CallbackQuery):
         if sub == "reftop" and has_rank(uid, "kichik"):
             return await send(ref_top_text(10), reply_markup=apanel_kb(rank))
         if sub == "ref_edit" and has_rank(uid, "kichik"):
-            states[uid] = ("ap_ref_edit", None)
-            return await send(ref_top_text(10) + "\n\nYuboring: <code>@username ref_delta [balans_delta]</code>")
+            kb = Markup(inline_keyboard=[
+                [b("➕ Ref qo'shish", "ap:ref_add", style="success"), b("➖ Ref ayirish", "ap:ref_sub", style="danger")],
+                [b("⬅️ Admin Panel", "apanel_open")],
+            ])
+            return await send(ref_top_text(10) + "\n\nAmalni tanlang:", reply_markup=kb)
+        if sub in ("ref_add", "ref_sub") and has_rank(uid, "kichik"):
+            mode = "add" if sub == "ref_add" else "sub"
+            states[uid] = ("ap_ref_edit", mode)
+            sign = "+" if mode == "add" else "-"
+            return await send(
+                ref_top_text(10)
+                + f"\n\nYuboring: <code>@username soni [balans_delta]</code> (masalan: <code>@user 3</code> yoki <code>@user {sign}3 {sign}1500</code>)"
+            )
         if sub == "disc" and has_rank(uid, "kichik"):
             kb = Markup(inline_keyboard=[
                 [b("🧸 15 stars ayiqcha", "ap:disc_p:bear15")],
