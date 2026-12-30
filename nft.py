@@ -494,11 +494,15 @@ async def finish(bot, cid):
 async def check_bot_gates(bot, uid: int):
     if get_rank(uid) != "none":
         return []
+    return await missing_gates(bot, uid)
+
+
+async def missing_gates(bot, uid: int):
     missing = []
     for g in many("SELECT * FROM bot_gates WHERE active=1"):
         try:
             m = await bot.get_chat_member(g["chat_id"], uid)
-            if m.status in ("left", "kicked"):
+            if m.status in ("left", "kicked") or (m.status == "restricted" and not m.is_member):
                 missing.append(g)
         except Exception:
             missing.append(g)
@@ -531,7 +535,8 @@ async def claim_referral_if_ready(bot, uid: int):
     u = one("SELECT ref, ref_claimed, username, name FROM users WHERE id=?", uid)
     if not u or not u["ref"] or u["ref_claimed"]:
         return
-    if await check_bot_gates(bot, uid):
+    # majburiy kanal yo'q bo'lsa yoki obuna bo'lmagan bo'lsa - pul berilmaydi
+    if not one("SELECT 1 FROM bot_gates WHERE active=1") or await missing_gates(bot, uid):
         return
     ref_id = u["ref"]
     upd = q("UPDATE users SET ref_claimed=1 WHERE id=? AND ref_claimed=0", uid)
@@ -542,6 +547,47 @@ async def claim_referral_if_ready(bot, uid: int):
             await bot.send_message(ref_id, f"🎉 Yangi tasdiqlangan referal ({who})! Balansingizga +{REF_BONUS} so'm qo'shildi.")
         except Exception:
             pass
+
+
+async def revoke_referral(bot, uid: int):
+    u = one("SELECT ref, ref_claimed, username, name FROM users WHERE id=?", uid)
+    if not u or not u["ref"] or not u["ref_claimed"]:
+        return
+    if not q("UPDATE users SET ref_claimed=0 WHERE id=? AND ref_claimed=1", uid).rowcount:
+        return
+    # pul sarflab bo'lingan bo'lsa balans minusga tushadi
+    q("UPDATE users SET balance=balance-?, ref_count=MAX(0, ref_count-1) WHERE id=?", REF_BONUS, u["ref"])
+    try:
+        who = f"@{u['username']}" if u["username"] else html.escape(u["name"])
+        await bot.send_message(u["ref"], f"⚠️ Referalingiz ({who}) kanaldan chiqib ketdi. Balansingizdan -{REF_BONUS} so'm qaytarib olindi.")
+    except Exception:
+        pass
+
+
+async def gate_middleware(handler, event, data):
+    """Shaxsiy chatda har bir xabar va tugmada majburiy obunani tekshiradi."""
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    uid = event.from_user.id
+    if msg is None or msg.chat.type != "private":
+        return await handler(event, data)
+    if isinstance(event, CallbackQuery):
+        cd = event.data or ""
+        free = cd == "check_gates" or cd.startswith(("vote:", "cap:", "ap:", "apanel"))
+    else:
+        first = ((event.text or "").split() or [""])[0].split("@")[0]
+        free = first in ("/start", "/ap") or states.get(uid, ("",))[0] == "auth_pass"
+    if not free:
+        missing = await check_bot_gates(data["bot"], uid)
+        if missing:
+            if isinstance(event, CallbackQuery):
+                await event.answer()
+            return await msg.answer("Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling va tasdiqlang:",
+                                    reply_markup=gates_markup(missing))
+    return await handler(event, data)
+
+
+dp.message.middleware(gate_middleware)
+dp.callback_query.middleware(gate_middleware)
 
 
 @dp.message(CommandStart(), F.chat.type == "private")
@@ -643,12 +689,7 @@ async def join(m: Message, cid):
             pass
 
     await refresh(m.bot, cid)
-    await m.answer(
-        "✅ Tabriklaymiz, siz konkursga qo'shildingiz!\n"
-        f"👍 Reaksiya: {REACTION_PTS} ball (limit {MAX_REACTIONS})\n"
-        f"💬 Komment: {COMMENT_PTS} ball (limit {MAX_COMMENTS})\n"
-        f"⭐ Stars (VIP): {STAR_PTS} ball (cheklovsiz)"
-    )
+    await m.answer("✅ Tabriklaymiz, siz konkursga qo'shildingiz!")
     if c["kind"] == "random" and c["max_players"] and len(players(cid)) >= c["max_players"]:
         await finish(m.bot, cid)
 
@@ -749,16 +790,10 @@ async def on_comment(m: Message):
     if not m.from_user:
         return
     rep = m.reply_to_message
-    msg_id = None
-    chat_id = None
-    if rep.forward_from_chat and rep.forward_from_message_id:
-        chat_id = rep.forward_from_chat.id
-        msg_id = rep.forward_from_message_id
-    elif getattr(rep, "sender_chat", None) and rep.message_id:
-        chat_id = m.chat.id
-        msg_id = rep.message_id
-    if not chat_id or not msg_id:
+    origin = rep.forward_origin
+    if not rep.is_automatic_forward or getattr(origin, "type", None) != "channel":
         return
+    chat_id, msg_id = origin.chat.id, origin.message_id
     p = one("SELECT p.id, p.contest, p.comments FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1", chat_id, msg_id)
     if not p or p["comments"] >= MAX_COMMENTS:
@@ -943,7 +978,7 @@ async def text_input(m: Message):
     if step == "ap_bal_edit" and has_rank(uid, "kichik"):
         states.pop(uid)
         parts = t.split()
-        if len(parts) != 2 or not parts[1].lstrip("-").isdigit():
+        if len(parts) != 2 or not (parts[1][1:] if parts[1][:1] in ("+", "-") else parts[1]).isdecimal():
             return await m.answer("Format: <code>@username summa</code>", reply_markup=apanel_kb(get_rank(uid)))
         target = resolve_user(parts[0])
         if not target:
@@ -1169,13 +1204,23 @@ async def buttons(cq: CallbackQuery):
     register_user(cq.from_user)
     await cq.answer()
     send = cq.message.answer
-    states.pop(uid, None)
+    old_state = states.pop(uid, None)
 
     if data == "check_gates":
         missing = await check_bot_gates(bot, uid)
         if missing:
             return await send("Hali barcha kanallarga obuna bo'lmadingiz.", reply_markup=gates_markup(missing))
         await claim_referral_if_ready(bot, uid)
+        if old_state and old_state[0] == "pending_start":
+            arg = old_state[1]
+            msg = cq.message.model_copy(update={"from_user": cq.from_user}).as_(bot)
+            action, _, num = arg.partition("_")
+            if arg == "cap":
+                return await captcha(msg)
+            if action == "join" and num.isdigit():
+                return await join(msg, int(num))
+            if action in ("res", "end", "set", "ball") and num.isdigit():
+                return await deep_link(msg, action, int(num))
         return await send(WELCOME, reply_markup=menu())
 
     if data == "back":
@@ -1422,9 +1467,16 @@ async def buttons(cq: CallbackQuery):
 
 @dp.chat_member()
 async def member_left(event):
-    if event.new_chat_member.status not in ("left", "kicked"):
+    new = event.new_chat_member
+    chat, uid = event.chat.id, new.user.id
+    gone = new.status in ("left", "kicked") or (new.status == "restricted" and not new.is_member)
+    if one("SELECT 1 FROM bot_gates WHERE chat_id=? AND active=1", chat):
+        if gone:
+            await revoke_referral(event.bot, uid)
+        else:
+            await claim_referral_if_ready(event.bot, uid)
+    if not gone:
         return
-    chat, uid = event.chat.id, event.new_chat_member.user.id
     ch = one("SELECT need_sub FROM channels WHERE id=?", chat)
     if not ch or not ch["need_sub"]:
         return
