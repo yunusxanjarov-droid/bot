@@ -1,9 +1,10 @@
-import asyncio, html, os, random, sqlite3, time
+import asyncio, html, os, random, re, sqlite3, time
 from pathlib import Path
 
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F
 from aiogram.client.default import DefaultBotProperties
+from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
     BufferedInputFile, Message, CallbackQuery,
@@ -57,6 +58,17 @@ for col, tbl in [
         db.execute(f"ALTER TABLE {tbl} ADD COLUMN {col}")
     except sqlite3.OperationalError:
         pass
+
+try:
+    db.execute("ALTER TABLE users ADD COLUMN lang TEXT DEFAULT ''")
+except sqlite3.OperationalError:
+    pass
+try:
+    db.execute("ALTER TABLE players ADD COLUMN tg_stars INTEGER DEFAULT 0")
+    db.execute("UPDATE players SET tg_stars=stars")
+    db.commit()
+except sqlite3.OperationalError:
+    pass
 
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
@@ -152,7 +164,7 @@ def menu():
         [b("🏪 Do'kon", "shop", style="success"), b("🎟 Promocode", "promo_use")],
         [b("👤 Profil / Balans", "link"), b("⚙️ Sozlamalar", "settings")],
         [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats")],
-        [b("ℹ️ Yordam", "help")],
+        [b("ℹ️ Yordam", "help"), b("🌐 Til", "lang_menu")],
     ])
 
 
@@ -207,6 +219,217 @@ HELP = ("ℹ️ <b>Yordam</b>\n\n"
         f"👥 Referal: tasdiqlangan obunadan keyin +{REF_BONUS} so'm.\n"
         "<b>Buyruqlar:</b> /top5 /top10 /tugat /top /export /ochir /qayta /homiy /cancel\n\n"
         f"👑 Adminlar: {ADMINS}\n🐞 Xatolar: {OWNER}")
+
+
+# ---------------- TIL ----------------
+LANGS = {"uz": "🇺🇿 O'zbekcha", "cyr": "🇺🇿 Ўзбекча", "ru": "🇷🇺 Русский", "en": "🇬🇧 English"}
+PICK_LANG = "🌐 Tilni tanlang / Тилни танланг / Выберите язык / Choose a language"
+
+# o'zbekcha bo'lak | ruscha | inglizcha
+TR_RAW = """
+🔥 <b>NFT Battle o'tkazmoqchimisiz?</b>|🔥 <b>Хотите провести NFT Battle?</b>|🔥 <b>Want to run an NFT Battle?</b>
+Bot orqali kanalingizda NFT battle, ovozli battle yoki random konkurs o'tkazing.|Проводите в своём канале NFT-батл, батл с голосованием или случайный розыгрыш.|Run an NFT battle, voting battle or random giveaway in your channel.
+📌 Botni kanalingizga admin qiling va tugmani tanlang.|📌 Сделайте бота админом канала и нажмите кнопку.|📌 Make the bot a channel admin and pick a button.
+🚀 Sinab ko'ring!|🚀 Попробуйте!|🚀 Try it!
+💎 NFT battle yaratish|💎 Создать NFT-батл|💎 Create NFT battle
+📂 Mening NFT battlelarim|📂 Мои NFT-батлы|📂 My NFT battles
+🙋 Battle yaratish|🙋 Создать батл|🙋 Create battle
+📋 Mening ovoz battlelarim|📋 Мои батлы с голосованием|📋 My voting battles
+➕ Konkurs yaratish|➕ Создать конкурс|➕ Create giveaway
+🔮 Mening konkurslarim|🔮 Мои конкурсы|🔮 My giveaways
+🔗 Referal havolangiz:|🔗 Ваша реферальная ссылка:|🔗 Your referral link:
+🔗 <b>Referal menyu</b>|🔗 <b>Реферальное меню</b>|🔗 <b>Referral menu</b>
+🔗 Referal|🔗 Рефералы|🔗 Referral
+🏪 Do'kon|🏪 Магазин|🏪 Shop
+<b>Do'kon</b>|<b>Магазин</b>|<b>Shop</b>
+🎟 Promocode ni kiriting:|🎟 Введите промокод:|🎟 Enter the promo code:
+🎟 Promocode|🎟 Промокод|🎟 Promo code
+👤 Profil / Balans|👤 Профиль / Баланс|👤 Profile / Balance
+⚙️ Sozlamalar|⚙️ Настройки|⚙️ Settings
+🌐 Til|🌐 Язык|🌐 Language
+🏁 NFT battleni tugatish|🏁 Завершить NFT-батл|🏁 End NFT battle
+📊 Statistika|📊 Статистика|📊 Statistics
+ℹ️ Yordam|ℹ️ Помощь|ℹ️ Help
+<b>Yordam</b>|<b>Помощь</b>|<b>Help</b>
+⬅️ Orqaga|⬅️ Назад|⬅️ Back
+🔄 Yangilash|🔄 Обновить|🔄 Refresh
+➕ Botni kanalga qo'shish|➕ Добавить бота в канал|➕ Add bot to channel
+Botdan foydalanish uchun quyidagi kanallarga obuna bo'ling va tasdiqlang:|Чтобы пользоваться ботом, подпишитесь на каналы и подтвердите:|Subscribe to these channels and confirm to use the bot:
+Hali barcha kanallarga obuna bo'lmadingiz.|Вы ещё не подписались на все каналы.|You haven't joined all the channels yet.
+Bot bu kanaldagi obunani tekshira olmayapti (bot kanalda admin emas):|Бот не может проверить подписку (он не админ в канале):|The bot can't check membership (it isn't an admin there):
+✅ Tasdiqlash|✅ Подтвердить|✅ Confirm
+📣 <i>Battle o'tkazmoqchi bo'lgan kanalingiz havolasini yuboring</i>|📣 <i>Отправьте ссылку на канал для батла</i>|📣 <i>Send the link to your channel</i>
+• @kanal_nomi yoki https://t.me/kanal_nomi|• @имя_канала или https://t.me/имя_канала|• @channel_name or https://t.me/channel_name
+• Yopiq kanal bo'lsa — kanaldan bitta postni shu yerga forward qiling.|• Для закрытого канала перешлите сюда любой пост из него.|• For a private channel, forward one of its posts here.
+❌ Bekor: /cancel|❌ Отмена: /cancel|❌ Cancel: /cancel
+Kanal topilmadi.|Канал не найден.|Channel not found.
+Siz yoki bot kanalda admin emassiz.|Вы или бот не админ в канале.|You or the bot aren't an admin of the channel.
+Nechta o'rin (g'olib) bo'lsin? (Masalan: 5)|Сколько призовых мест? (Например: 5)|How many winners? (e.g. 5)
+1 dan 50 gacha son yozing.|Введите число от 1 до 50.|Enter a number from 1 to 50.
+-o'ringa qanaqa sovg'a berilsin?|-е место: какой приз?|: what is the prize for this place?
+Sovrin nima? (yo'q bo'lsa - yozing)|Какой приз? (если нет — напишите -)|What is the prize? (send - if none)
+Nechta odam kirganda konkurs STOP bo'lsin? (Masalan: 50)|При скольких участниках остановить конкурс? (Например: 50)|Stop the giveaway at how many participants? (e.g. 50)
+1 dan 10000 gacha son yozing.|Введите число от 1 до 10000.|Enter a number from 1 to 10000.
+Qo'shimcha shartlar bo'lsa yozing. Yo'q bo'lsa: -|Напишите дополнительные условия. Если нет: -|Send extra rules, or - if none.
+2000 belgigacha yozing.|Не больше 2000 символов.|2000 characters at most.
+Qachon tugasin? Format <b>kun:soat:minut</b> (masalan: 1:12:0 yoki 0:0:0 = qo'lda)|Когда завершить? Формат <b>дни:часы:минуты</b> (например: 1:12:0, а 0:0:0 = вручную)|When should it end? Format <b>days:hours:minutes</b> (e.g. 1:12:0; 0:0:0 = manually)
+Noto'g'ri format. Masalan: 2:0:0 (2 kun) yoki 0:5:30 yoki 0:0:0|Неверный формат. Например: 2:0:0 (2 дня), 0:5:30 или 0:0:0|Wrong format. E.g. 2:0:0 (2 days), 0:5:30 or 0:0:0
+Post chiqmadi. Botga post yozish huquqini bering.|Пост не опубликован. Дайте боту право публиковать.|Couldn't post. Give the bot permission to post.
+Tayyor ✅ Kanalga joylandi|Готово ✅ Опубликовано в канале|Done ✅ Posted to the channel
+✅ Tabriklaymiz, siz konkursga qo'shildingiz!|✅ Поздравляем, вы участвуете в конкурсе!|✅ You've joined the contest!
+Bu konkurs tugagan yoki topilmadi.|Конкурс завершён или не найден.|This contest has ended or doesn't exist.
+Avval kanal va homiylarga obuna bo'ling.|Сначала подпишитесь на канал и спонсоров.|Join the channel and sponsors first.
+Siz bu konkursda allaqachon qatnashyapsiz ✅|Вы уже участвуете ✅|You're already in ✅
+Ishtirokchilar limiti to'ldi, konkurs yakunlandi.|Лимит участников заполнен, конкурс завершён.|The contest is full and has ended.
+🤖 Robot emasligingizni tasdiqlang:|🤖 Подтвердите, что вы не робот:|🤖 Confirm you're not a robot:
+✅ Tasdiqlandi. Kanalga qaytib, ovoz bering.|✅ Подтверждено. Вернитесь в канал и голосуйте.|✅ Verified. Go back to the channel and vote.
+Bekor qilindi.|Отменено.|Cancelled.
+⛔ Siz botdan bloklangansiz.|⛔ Вы заблокированы в боте.|⛔ You are blocked.
+⛔ Siz bloklangansiz.|⛔ Вы заблокированы.|⛔ You are blocked.
+⛔ Bu tugma faqat kanal adminlari uchun.|⛔ Только для админов канала.|⛔ Channel admins only.
+❌ Bunday promocode topilmadi.|❌ Промокод не найден.|❌ Promo code not found.
+⚠️ Promocode tugadi.|⚠️ Промокод закончился.|⚠️ This promo code is used up.
+❌ Siz bu promocodedan allaqachon foydalangansiz.|❌ Вы уже использовали этот промокод.|❌ You've already used this code.
+✅ Promocode qabul qilindi!|✅ Промокод принят!|✅ Promo code accepted!
+🎁 Sovg'a:|🎁 Подарок:|🎁 Gift:
+Agar spam bo'lsangiz|Если у вас спам-ограничение, вступите в группу|If you're spam-limited, join
+guruhga qo'shilib,|, отметьте|, tag
+ni atmetka qilib|и напишите|and write
+deb yozing.|.|.
+Adminlar ko'rib tasdiqlagandan keyin balansingizga avtomatik stars tushadi!|После проверки админами вы получите Stars.|You'll get the Stars after admins approve.
+👥 Taklif qilinganlar:|👥 Приглашено:|👥 Invited:
+💰 Yig'ilgan summa:|💰 Накоплено:|💰 Earned:
+Havola:|Ссылка:|Link:
+🏆 Ref Top|🏆 Топ рефералов|🏆 Top referrers
+👥 Hali referal top yo'q.|👥 Топа пока нет.|👥 No top yet.
+Referallar</b>|Рефералы</b>|Referrals</b>
+👤 <b>Profilingiz</b>|👤 <b>Ваш профиль</b>|👤 <b>Your profile</b>
+Balansingiz:|Ваш баланс:|Your balance:
+Balans:|Баланс:|Balance:
+👥 Referallar:|👥 Рефералы:|👥 Referrals:
+tasdiqlangan obunadan|за подтверждённую подписку|per confirmed subscription
+so'm/referal|сум за реферала|UZS per referral
+🎉 Yangi tasdiqlangan referal|🎉 Новый подтверждённый реферал|🎉 New confirmed referral
+Balansingizga|На ваш баланс|Your balance got
+qo'shildi.|зачислено.|.
+⚠️ Referalingiz|⚠️ Ваш реферал|⚠️ Your referral
+kanaldan chiqib ketdi. Balansingizdan|вышел из канала. С баланса|left the channel. From your balance
+qaytarib olindi.|списано.|was taken back.
+15 stars ayiqcha|мишка за 15 stars|15-star teddy bear
+Mahsulot topilmadi.|Товар не найден.|Item not found.
+❌ Balans yetarli emas|❌ Недостаточно средств|❌ Not enough balance
+🛒 Sotib olishni tasdiqlaysizmi?|🛒 Подтвердить покупку?|🛒 Confirm the purchase?
+Narxi:|Цена:|Price:
+✅ Ha, sotib olaman|✅ Да, купить|✅ Yes, buy
+❌ Yo'q, bekor|❌ Нет, отмена|❌ No, cancel
+Narx o'zgardi, qaytadan tanlang.|Цена изменилась, выберите заново.|The price changed, choose again.
+✅ Xarid qilindi:|✅ Куплено:|✅ Purchased:
+so'm|сум|UZS
+📣 Kanallar:|📣 Каналы:|📣 Channels:
+👥 Userlar:|👥 Пользователи:|👥 Users:
+📂 Sizda faol NFT battle yo'q.|📂 У вас нет активных NFT-батлов.|📂 You have no active NFT battles.
+Sizda hali ovozli battle yo'q.|У вас нет батлов с голосованием.|You have no voting battles yet.
+🔮 Sizda hali konkurs yo'q.|🔮 У вас нет конкурсов.|🔮 You have no giveaways yet.
+Faol konkurslar:|Активные конкурсы:|Active contests:
+ tugatish| завершить| end
+Yakunlandi 🏁|Завершено 🏁|Ended 🏁
+❌ Bot admin bo'lgan kanal topilmadi.|❌ Нет канала, где бот админ.|❌ No channel where the bot is admin.
+Kanalni tanlang:|Выберите канал:|Choose a channel:
+Topilmadi yoki siz admin emassiz.|Не найдено или вы не админ.|Not found, or you're not an admin.
+Siz admin emassiz.|Вы не админ.|You're not an admin.
+Admin emassiz.|Вы не админ.|You're not an admin.
+Battle tugagan.|Батл завершён.|The battle is over.
+battle tugatilsinmi?|батл завершить?|battle: end it?
+Ha, tugatish|Да, завершить|Yes, end it
+Yozing: o'rin tur soni (masalan: 1 s 2 yoki 1 10)|Напишите: место тип число (например: 1 s 2 или 1 10)|Send: place type amount (e.g. 1 s 2 or 1 10)
+Masalan: 1 s 2 yoki 1 10|Например: 1 s 2 или 1 10|E.g. 1 s 2 or 1 10
+Ball qo'shildi ✅|Баллы добавлены ✅|Points added ✅
+Mumkin emas.|Невозможно.|Not allowed.
+O'z kanaliga obuna shart|Обязательна подписка на канал|Channel subscription required
+ni olib tashlash|убрать| remove
+➕ Majburiy kanal qo'shish|➕ Добавить обязательный канал|➕ Add required channel
+Majburiy kanal @nomini yuboring:|Отправьте @имя канала:|Send the channel @username:
+Botni kanalga admin qiling.|Сделайте бота админом канала.|Make the bot a channel admin.
+Topilmadi.|Не найдено.|Not found.
+👥 Referal: tasdiqlangan obunadan keyin|👥 Реферал: после подтверждения подписки|👥 Referral: after a confirmed subscription
+<b>Buyruqlar:</b>|<b>Команды:</b>|<b>Commands:</b>
+👑 Adminlar:|👑 Админы:|👑 Admins:
+🐞 Xatolar:|🐞 Ошибки:|🐞 Bugs:
+NFT battle — Reaksiya|NFT-батл — реакция|NFT battle — reaction
+Komment|комментарий|comment
+kishi boshiga 1 marta|1 раз от человека|once per person
+VIP cheklovsiz|VIP без лимита|VIP unlimited
+ ball, limit| балл., лимит| pt, limit
+ ball| балл.| pt
+"""
+TR = sorted((line.split("|") for line in TR_RAW.strip("\n").splitlines()), key=lambda r: -len(r[0]))
+TR_RE = re.compile("|".join(re.escape(r[0]) for r in TR))
+TR_MAP = {r[0]: r for r in TR}
+
+KEEP = r"<[^>]+>|https?://\S+|@\w+|/\w+|NFT|VIP|STOP|Stars|stars"
+PAIRS = {"o'": "ў", "g'": "ғ", "sh": "ш", "ch": "ч", "yo": "ё", "yu": "ю", "ya": "я", "ye": "е"}
+LETTERS = dict(zip("abdefghijklmnopqrstuvxyz'", "абдефгҳижклмнопқрстувхйзъ"))
+
+
+def cyrillic(text):
+    def conv(match):
+        s = match.group(0)
+        if re.fullmatch(KEEP, s):
+            return s
+        low = s.lower()
+        if low in PAIRS:
+            r = PAIRS[low]
+        elif low == "e" and (match.start() == 0 or not match.string[match.start() - 1].isalpha()):
+            r = "э"
+        else:
+            r = LETTERS.get(low, s)
+        return r.upper() if s[0].isupper() else r
+    text = text.replace("Promocode", "Промокод").replace("promocode", "промокод")
+    return re.sub(KEEP + r"|[oOgG]'|[sScC][hH]|[yY][oOuUaAeE]|[A-Za-z']", conv, text)
+
+
+def translate(text, lang):
+    if lang == "cyr":
+        return TR_RE.sub(lambda m: cyrillic(m.group(0)), text)
+    col = {"ru": 1, "en": 2}[lang]
+    return TR_RE.sub(lambda m: TR_MAP[m.group(0)][col], text)
+
+
+async def lang_middleware(make_request, bot, method):
+    chat = getattr(method, "chat_id", None)
+    if isinstance(chat, int) and chat > 0:  # faqat shaxsiy chat, kanal postlari o'zgarmaydi
+        row = one("SELECT lang FROM users WHERE id=?", chat)
+        lang = row["lang"] if row else ""
+        kb = getattr(method, "reply_markup", None)
+        buttons_ = [x for line in getattr(kb, "inline_keyboard", []) for x in line]
+        is_admin_panel = any((x.callback_data or "").startswith(("ap:", "apanel")) for x in buttons_)
+        if lang in ("cyr", "ru", "en") and not is_admin_panel:
+            upd = {}
+            if getattr(method, "text", None):
+                upd["text"] = translate(method.text, lang)
+            if buttons_:
+                upd["reply_markup"] = Markup(inline_keyboard=[
+                    [x.model_copy(update={"text": translate(x.text, lang)}) for x in line]
+                    for line in kb.inline_keyboard])
+            method = method.model_copy(update=upd)
+    return await make_request(bot, method)
+
+
+def lang_kb():
+    return Markup(inline_keyboard=[[b(name, f"lang:{code}")] for code, name in LANGS.items()])
+
+
+@dp.callback_query(F.data.startswith("lang:"))
+async def set_lang(cq: CallbackQuery):
+    code = cq.data[5:]
+    await cq.answer()
+    if code not in LANGS or cq.message.chat.type != "private":
+        return
+    register_user(cq.from_user)
+    q("UPDATE users SET lang=? WHERE id=?", code, cq.from_user.id)
+    step, arg = states.pop(cq.from_user.id, (None, ""))
+    msg = cq.message.model_copy(update={"from_user": cq.from_user}).as_(cq.bot)
+    await proceed(msg, arg if step == "pending_start" else "")
 
 
 def player_score_expr():
@@ -423,6 +646,9 @@ async def refresh(bot, cid):
     try:
         await bot.edit_message_text(text, chat_id=c["chat"], message_id=c["msg"], reply_markup=kb,
                                     disable_web_page_preview=c["kind"] != "nft")
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        await refresh(bot, cid)
     except Exception:
         pass
 
@@ -436,6 +662,9 @@ async def refresh_player_card(bot, pid):
         return
     try:
         await bot.edit_message_text(participant_card_text(p), chat_id=c["chat"], message_id=p["post_msg"])
+    except TelegramRetryAfter as e:
+        await asyncio.sleep(e.retry_after)
+        await refresh_player_card(bot, pid)
     except Exception:
         pass
 
@@ -504,8 +733,9 @@ async def missing_gates(bot, uid: int):
             m = await bot.get_chat_member(g["chat_id"], uid)
             if m.status in ("left", "kicked") or (m.status == "restricted" and not m.is_member):
                 missing.append(g)
-        except Exception:
-            missing.append(g)
+        except Exception as e:
+            print(f"Obunani tekshirib bo'lmadi ({g['username']}): {e}")
+            missing.append(dict(g, error=True))
     return missing
 
 
@@ -572,7 +802,7 @@ async def gate_middleware(handler, event, data):
         return await handler(event, data)
     if isinstance(event, CallbackQuery):
         cd = event.data or ""
-        free = cd == "check_gates" or cd.startswith(("vote:", "cap:", "ap:", "apanel"))
+        free = cd == "check_gates" or cd.startswith(("lang:", "vote:", "cap:", "ap:", "apanel"))
     else:
         first = ((event.text or "").split() or [""])[0].split("@")[0]
         free = first in ("/start", "/ap") or states.get(uid, ("",))[0] == "auth_pass"
@@ -600,6 +830,15 @@ async def start(m: Message, command: CommandObject):
     ref = int(arg[4:]) if arg.startswith("ref_") and arg[4:].isdigit() and len(arg) < 20 else None
     register_user(m.from_user, ref)
 
+    if not one("SELECT lang FROM users WHERE id=?", uid)["lang"]:
+        states[uid] = ("pending_start", arg)
+        return await m.answer(PICK_LANG, reply_markup=lang_kb())
+    await proceed(m, arg)
+
+
+async def proceed(m, arg):
+    uid = m.from_user.id
+    states.pop(uid, None)
     missing = await check_bot_gates(m.bot, uid)
     if missing:
         states[uid] = ("pending_start", arg)
@@ -760,7 +999,7 @@ async def on_reaction(event: MessageReactionUpdated):
 
 @dp.message_reaction_count()
 async def on_reaction_count(event: MessageReactionCountUpdated):
-    p = one("SELECT p.id, p.contest, p.reactions, p.stars FROM players p JOIN contests c ON c.id=p.contest "
+    p = one("SELECT p.id, p.contest, p.reactions, p.stars, p.tg_stars FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1", event.chat.id, event.message_id)
     if not p:
         return
@@ -777,8 +1016,8 @@ async def on_reaction_count(event: MessageReactionCountUpdated):
     if reg_capped != p["reactions"]:
         q("UPDATE players SET reactions=? WHERE id=?", reg_capped, p["id"])
         changed = True
-    if paid > 0 and paid != p["stars"]:
-        q("UPDATE players SET stars=? WHERE id=?", paid, p["id"])
+    if paid != p["tg_stars"]:
+        q("UPDATE players SET stars=MAX(0, stars+?), tg_stars=? WHERE id=?", paid - p["tg_stars"], paid, p["id"])
         changed = True
     if changed:
         await later_player(event.bot, p["id"])
@@ -924,6 +1163,9 @@ async def text_input(m: Message):
     if uid not in states:
         return await m.answer(WELCOME, reply_markup=menu())
     step, data = states[uid]
+
+    if step == "pending_start":
+        return await proceed(m, data)
 
     if step == "promo_use":
         states.pop(uid, None)
@@ -1209,19 +1451,17 @@ async def buttons(cq: CallbackQuery):
     if data == "check_gates":
         missing = await check_bot_gates(bot, uid)
         if missing:
-            return await send("Hali barcha kanallarga obuna bo'lmadingiz.", reply_markup=gates_markup(missing))
-        await claim_referral_if_ready(bot, uid)
-        if old_state and old_state[0] == "pending_start":
-            arg = old_state[1]
-            msg = cq.message.model_copy(update={"from_user": cq.from_user}).as_(bot)
-            action, _, num = arg.partition("_")
-            if arg == "cap":
-                return await captcha(msg)
-            if action == "join" and num.isdigit():
-                return await join(msg, int(num))
-            if action in ("res", "end", "set", "ball") and num.isdigit():
-                return await deep_link(msg, action, int(num))
-        return await send(WELCOME, reply_markup=menu())
+            states[uid] = old_state or ("pending_start", "")
+            broken = [g["username"] for g in missing if isinstance(g, dict)]
+            text = "Hali barcha kanallarga obuna bo'lmadingiz."
+            if broken:
+                text = "Bot bu kanaldagi obunani tekshira olmayapti (bot kanalda admin emas): " + ", ".join(broken)
+            return await send(text, reply_markup=gates_markup(missing))
+        arg = old_state[1] if old_state and old_state[0] == "pending_start" else ""
+        return await proceed(cq.message.model_copy(update={"from_user": cq.from_user}).as_(bot), arg)
+
+    if data == "lang_menu":
+        return await send(PICK_LANG, reply_markup=lang_kb())
 
     if data == "back":
         return await send(WELCOME, reply_markup=menu())
@@ -1259,8 +1499,9 @@ async def buttons(cq: CallbackQuery):
         ])
         return await send(f"🏪 <b>Do'kon</b>\n💰 Balansingiz: <b>{bal} so'm</b>", reply_markup=kb)
 
-    if data.startswith("buy:"):
-        code = data.split(":", 1)[1]
+    if data.startswith(("buy:", "buyok:")):
+        parts = data.split(":")
+        code = parts[1]
         if code not in SHOP_ITEMS:
             return await send("Mahsulot topilmadi.")
         item_name, _ = SHOP_ITEMS[code]
@@ -1269,7 +1510,21 @@ async def buttons(cq: CallbackQuery):
         bal = u["balance"] if u else 0
         if bal < price:
             return await send(f"❌ Balans yetarli emas ({bal}/{price} so'm).", reply_markup=back())
-        q("UPDATE users SET balance=balance-? WHERE id=?", price, uid)
+        if parts[0] == "buy":
+            return await send(
+                f"🛒 Sotib olishni tasdiqlaysizmi?\n\n<b>{item_name}</b>\nNarxi: <b>{price} so'm</b>",
+                reply_markup=Markup(inline_keyboard=[[
+                    b("✅ Ha, sotib olaman", f"buyok:{code}:{price}", style="success"),
+                    b("❌ Yo'q, bekor", "shop", style="danger")]]))
+        # tugmalarni olib tashlaymiz: ikki marta bosilsa ikki marta yechilmasin
+        try:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            return
+        if parts[2] != str(price):
+            return await send("Narx o'zgardi, qaytadan tanlang.", reply_markup=back())
+        if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", price, uid, price).rowcount:
+            return
         q("INSERT INTO shop_orders(user_id,item,price,created) VALUES(?,?,?,?)", uid, item_name, price, int(time.time()))
         for oid in OWNER_IDS:
             try:
@@ -1515,6 +1770,7 @@ async def timer(bot):
 async def main():
     global BOT_NAME
     bot = Bot(read_token(), default=DefaultBotProperties(parse_mode="HTML"))
+    bot.session.middleware(lang_middleware)
     BOT_NAME = (await bot.get_me()).username
     print(f"Bot ishlayapti: @{BOT_NAME}")
     await start_health_server()
