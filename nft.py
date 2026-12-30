@@ -641,9 +641,12 @@ def post(cid):
 
 
 def ref_top_text(limit: int = 10) -> str:
+    # havola orqali kirgan har bir odam sanaladi; pul esa obunadan keyin beriladi
     rows = many(
-        "SELECT id, name, username, ref_count, balance FROM users "
-        "WHERE ref_count > 0 ORDER BY ref_count DESC, id ASC LIMIT ?",
+        "SELECT id, name, username, balance, "
+        "MAX(ref_count, (SELECT COUNT(*) FROM users f WHERE f.ref=users.id)) AS ref_count "
+        "FROM users WHERE ref_count > 0 OR id IN (SELECT ref FROM users WHERE ref IS NOT NULL) "
+        "ORDER BY ref_count DESC, id ASC LIMIT ?",
         limit
     )
     if not rows:
