@@ -8,7 +8,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
     BufferedInputFile, Message, CallbackQuery,
-    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery,
+    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery, ChatJoinRequest,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 )
 
@@ -70,6 +70,10 @@ try:
 except sqlite3.OperationalError:
     pass
 
+db.execute("CREATE TABLE IF NOT EXISTS threads(chat INTEGER, msg INTEGER, channel INTEGER, post INTEGER, UNIQUE(chat, msg))")
+
+db.execute("CREATE TABLE IF NOT EXISTS join_requests(chat INTEGER, user INTEGER, UNIQUE(chat, user))")
+
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
@@ -82,6 +86,7 @@ SHOP_ITEMS = {
 
 dp = Dispatcher()
 pending = set()
+last_count = {}
 pending_players = set()
 states = {}
 authed_ap = set()
@@ -92,7 +97,7 @@ ADMINS = "@Vmzhs, @Crypto_saIIer"
 STARS_GROUP = "@stars_yechish"
 
 REACTION_PTS = 1
-COMMENT_PTS = 1
+COMMENT_PTS = 3
 STAR_PTS = 5
 MAX_REACTIONS = 300
 MAX_COMMENTS = 300
@@ -348,13 +353,18 @@ Mumkin emas.|Невозможно.|Not allowed.
 O'z kanaliga obuna shart|Обязательна подписка на канал|Channel subscription required
 ni olib tashlash|убрать| remove
 ➕ Majburiy kanal qo'shish|➕ Добавить обязательный канал|➕ Add required channel
-Majburiy kanal @nomini yuboring:|Отправьте @имя канала:|Send the channel @username:
+Majburiy kanal @nomini yoki zayavka havolasini yuboring:|Отправьте @имя канала или ссылку с заявкой:|Send the channel @username or a join-request link:
+Endi o'sha yopiq kanaldan bitta postni shu yerga forward qiling.|Теперь перешлите сюда пост из этого закрытого канала.|Now forward a post from that private channel here.
+Bot kanalda admin bo'lishi va taklif qilish (invite users) huquqiga ega bo'lishi shart.|Бот должен быть админом с правом приглашать.|The bot must be an admin with the invite users right.
+Kanal aniqlanmadi. Botni admin qilib, kanaldan post forward qiling (/cancel).|Канал не определён. Сделайте бота админом и перешлите пост (/cancel).|Channel not recognised. Make the bot an admin and forward a post (/cancel).
 Botni kanalga admin qiling.|Сделайте бота админом канала.|Make the bot a channel admin.
 Topilmadi.|Не найдено.|Not found.
 👥 Referal: tasdiqlangan obunadan keyin|👥 Реферал: после подтверждения подписки|👥 Referral: after a confirmed subscription
 <b>Buyruqlar:</b>|<b>Команды:</b>|<b>Commands:</b>
 👑 Adminlar:|👑 Админы:|👑 Admins:
 🐞 Xatolar:|🐞 Ошибки:|🐞 Bugs:
+⚠️ Kanalga muhokama guruhi ulanmagan, kommentlar hisoblanmaydi.|⚠️ К каналу не привязана группа обсуждения, комментарии не считаются.|⚠️ No discussion group is linked, so comments won't count.
+⚠️ Bot muhokama guruhida admin emas, kommentlar hisoblanmaydi.|⚠️ Бот не админ в группе обсуждения, комментарии не считаются.|⚠️ The bot isn't an admin in the discussion group, so comments won't count.
 NFT battle — Reaksiya|NFT-батл — реакция|NFT battle — reaction
 Komment|комментарий|comment
 kishi boshiga 1 marta|1 раз от человека|once per person
@@ -483,8 +493,10 @@ def participant_card_text(p):
     r_cnt = min(p["reactions"], MAX_REACTIONS)
     c_cnt = min(p["comments"], MAX_COMMENTS)
     total = p["bonus"] + r_cnt * REACTION_PTS + p["stars"] * STAR_PTS + c_cnt * COMMENT_PTS
+    c = one("SELECT kind FROM contests WHERE id=?", p["contest"])
+    title = "OVOZLI BATTLE" if c and c["kind"] == "vote" else "NFT BATTLE"
     return (
-        f"NFT BATTLE\n"
+        f"{title}\n"
         f"👤 Ishtirokchi: {html.escape(p['name'])}{html.escape(uname)} ({p['attempt']}-marta)\n\n"
         f"👍 Reaksiyalar: {r_cnt}/{MAX_REACTIONS} ({r_cnt * REACTION_PTS} ball)\n"
         f"💬 Kommentlar: {c_cnt}/{MAX_COMMENTS} ({c_cnt * COMMENT_PTS} ball)\n"
@@ -533,7 +545,7 @@ def nft_post(c, pcount):
 def post(cid):
     c = one("SELECT * FROM contests WHERE id=?", cid)
     ps = players(cid)
-    if c["kind"] == "nft":
+    if c["kind"] in ("nft", "vote"):
         return nft_post(c, len(ps))
     limit_txt = f"{len(ps)}/{c['max_players']}" if c["max_players"] else str(len(ps))
     text = f"<b>{TITLES[c['kind']]} #{cid}</b>\n\nIshtirokchilar: {limit_txt}"
@@ -543,14 +555,7 @@ def post(cid):
         rem = max(0, c["ends"] - int(time.time()))
         text += f"\n⏰ Tugaydi: {fmt_dhm(rem)}"
     rows = []
-    if c["kind"] == "random":
-        text += f"\nG'oliblar soni: {c['winners']}"
-    else:
-        for i, p in enumerate(ps, 1):
-            name = html.escape(p["name"])
-            text += f"\n{i}. {name} — {p['score']}"
-            if c["active"]:
-                rows.append([b(f"❤️ {p['name']} — {p['score']}", f"vote:{p['id']}")])
+    text += f"\nG'oliblar soni: {c['winners']}"
     if c["active"]:
         rows.append([b("✅ Ishtirok etish", url=f"https://t.me/{BOT_NAME}?start=join_{cid}", style="success")])
     else:
@@ -645,7 +650,7 @@ async def refresh(bot, cid):
     text, kb = post(cid)
     try:
         await bot.edit_message_text(text, chat_id=c["chat"], message_id=c["msg"], reply_markup=kb,
-                                    disable_web_page_preview=c["kind"] != "nft")
+                                    disable_web_page_preview=True)
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
         await refresh(bot, cid)
@@ -720,19 +725,59 @@ async def finish(bot, cid):
     await bot.send_message(c["chat"], f"<b>{TITLES[c['kind']]} #{cid} yakunlandi!</b>\n\n{result}")
 
 
+async def comment_warning(bot, chat_id):
+    try:
+        linked = (await bot.get_chat(chat_id)).linked_chat_id
+        if not linked:
+            return "⚠️ Kanalga muhokama guruhi ulanmagan, kommentlar hisoblanmaydi."
+        me = await bot.me()
+        if (await bot.get_chat_member(linked, me.id)).status == "administrator":
+            return ""
+    except Exception as e:
+        print("Muhokama guruhini tekshirib bo'lmadi:", e)
+    return "⚠️ Bot muhokama guruhida admin emas, kommentlar hisoblanmaydi."
+
+
+def requested(chat, uid) -> bool:
+    return bool(one("SELECT 1 FROM join_requests WHERE chat=? AND user=?", chat, uid))
+
+
+def invite_link(text):
+    m = re.fullmatch(r"(?:https?://)?t\.me/((?:\+|joinchat/)[\w-]+)", text.strip())
+    return f"https://t.me/{m.group(1)}" if m else None
+
+
+async def private_channel(m):
+    """Forward qilingan postdan yopiq kanalni oladi; bot admin bo'lmasa None."""
+    ch = getattr(m.forward_origin, "chat", None)
+    if not ch or ch.type != "channel" or not await is_admin(m.bot, ch.id, (await m.bot.me()).id):
+        return None
+    return ch
+
+
+ASK_FORWARD = ("Endi o'sha yopiq kanaldan bitta postni shu yerga forward qiling.\n"
+               "Bot kanalda admin bo'lishi va taklif qilish (invite users) huquqiga ega bo'lishi shart.")
+
+
+@dp.chat_join_request()
+async def on_join_request(req: ChatJoinRequest):
+    q("INSERT OR IGNORE INTO join_requests VALUES(?,?)", req.chat.id, req.from_user.id)
+
+
 async def check_bot_gates(bot, uid: int):
     if get_rank(uid) != "none":
         return []
     return await missing_gates(bot, uid)
 
 
-async def missing_gates(bot, uid: int):
+async def missing_gates(bot, uid: int, strict: bool = False):
     missing = []
     for g in many("SELECT * FROM bot_gates WHERE active=1"):
         try:
             m = await bot.get_chat_member(g["chat_id"], uid)
             if m.status in ("left", "kicked") or (m.status == "restricted" and not m.is_member):
-                missing.append(g)
+                if strict or not requested(g["chat_id"], uid):
+                    missing.append(g)
         except Exception as e:
             print(f"Obunani tekshirib bo'lmadi ({g['username']}): {e}")
             missing.append(dict(g, error=True))
@@ -744,7 +789,8 @@ def gates_markup(missing):
     for g in missing:
         uname = (g["username"] or "").lstrip("@")
         if uname:
-            rows.append([b(f"➕ {g['title'] or uname}", url=f"https://t.me/{uname}")])
+            url = uname if uname.startswith("https://") else f"https://t.me/{uname}"
+            rows.append([b(f"➕ {g['title'] or uname}", url=url)])
     rows.append([b("✅ Tasdiqlash", "check_gates", style="success")])
     return Markup(inline_keyboard=rows)
 
@@ -766,7 +812,7 @@ async def claim_referral_if_ready(bot, uid: int):
     if not u or not u["ref"] or u["ref_claimed"]:
         return
     # majburiy kanal yo'q bo'lsa yoki obuna bo'lmagan bo'lsa - pul berilmaydi
-    if not one("SELECT 1 FROM bot_gates WHERE active=1") or await missing_gates(bot, uid):
+    if not one("SELECT 1 FROM bot_gates WHERE active=1") or await missing_gates(bot, uid, strict=True):
         return
     ref_id = u["ref"]
     upd = q("UPDATE users SET ref_claimed=1 WHERE id=? AND ref_claimed=0", uid)
@@ -887,7 +933,7 @@ async def subscribed(bot, chat, user):
     need += [r["sponsor"] for r in many("SELECT sponsor FROM sponsors WHERE chat=?", chat)]
     for target in need:
         try:
-            if (await bot.get_chat_member(target, user)).status in ("left", "kicked"):
+            if (await bot.get_chat_member(target, user)).status in ("left", "kicked") and not requested(target, user):
                 return False
         except Exception:
             return False
@@ -920,12 +966,12 @@ async def join(m: Message, cid):
     ).lastrowid
     p = one("SELECT * FROM players WHERE id=?", pid)
 
-    if c["kind"] == "nft":
+    if c["kind"] in ("nft", "vote"):
         try:
             pmsg = await m.bot.send_message(c["chat"], participant_card_text(p))
             q("UPDATE players SET post_msg=? WHERE id=?", pmsg.message_id, pid)
-        except Exception:
-            pass
+        except Exception as e:
+            print("Ishtirokchi posti chiqmadi:", e)
 
     await refresh(m.bot, cid)
     await m.answer("✅ Tabriklaymiz, siz konkursga qo'shildingiz!")
@@ -1003,6 +1049,10 @@ async def on_reaction_count(event: MessageReactionCountUpdated):
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1", event.chat.id, event.message_id)
     if not p:
         return
+    key = (event.chat.id, event.message_id)
+    if key in last_count and event.date < last_count[key]:
+        return
+    last_count[key] = event.date
     reg, paid = 0, 0
     for item in (event.reactions or []):
         rtype = getattr(getattr(item, "type", None), "type", None)
@@ -1024,15 +1074,27 @@ async def on_reaction_count(event: MessageReactionCountUpdated):
         await later(event.bot, p["contest"])
 
 
-@dp.message(F.chat.type.in_({"group", "supergroup"}), F.reply_to_message)
+@dp.message(F.chat.type.in_({"group", "supergroup"}), F.is_automatic_forward)
+async def on_channel_post_copy(m: Message):
+    origin = m.forward_origin
+    if getattr(origin, "type", None) == "channel":
+        q("INSERT OR REPLACE INTO threads VALUES(?,?,?,?)", m.chat.id, m.message_id, origin.chat.id, origin.message_id)
+
+
+@dp.message(F.chat.type.in_({"group", "supergroup"}))
 async def on_comment(m: Message):
     if not m.from_user:
         return
     rep = m.reply_to_message
-    origin = rep.forward_origin
-    if not rep.is_automatic_forward or getattr(origin, "type", None) != "channel":
-        return
-    chat_id, msg_id = origin.chat.id, origin.message_id
+    origin = rep.forward_origin if rep and rep.is_automatic_forward else None
+    if getattr(origin, "type", None) == "channel":
+        chat_id, msg_id = origin.chat.id, origin.message_id
+    else:  # komment ichidagi javoblar
+        root = m.message_thread_id or (rep.message_id if rep else None)
+        t = one("SELECT channel, post FROM threads WHERE chat=? AND msg=?", m.chat.id, root)
+        if not t:
+            return
+        chat_id, msg_id = t["channel"], t["post"]
     p = one("SELECT p.id, p.contest, p.comments FROM players p JOIN contests c ON c.id=p.contest "
             "WHERE c.chat=? AND p.post_msg=? AND c.active=1", chat_id, msg_id)
     if not p or p["comments"] >= MAX_COMMENTS:
@@ -1280,6 +1342,18 @@ async def text_input(m: Message):
         return await m.answer(f"✅ Promocode yaratildi: <b>{code}</b> — {html.escape(data)} ({limit_n} ta)",
                               reply_markup=apanel_kb(get_rank(uid)))
 
+    if step == "ap_gate_add" and has_rank(uid, "orta") and invite_link(t):
+        states[uid] = ("ap_gate_fwd", invite_link(t))
+        return await m.answer(ASK_FORWARD)
+
+    if step == "ap_gate_fwd" and has_rank(uid, "orta"):
+        ch = await private_channel(m)
+        if not ch:
+            return await m.answer("Kanal aniqlanmadi. Botni admin qilib, kanaldan post forward qiling (/cancel).")
+        states.pop(uid)
+        q("INSERT OR REPLACE INTO bot_gates(chat_id,username,title,active) VALUES(?,?,?,1)", ch.id, data, ch.title)
+        return await m.answer("✅ Majburiy kirish kanali qo'shildi.", reply_markup=apanel_kb(get_rank(uid)))
+
     if step == "ap_gate_add" and has_rank(uid, "orta"):
         states.pop(uid)
         try:
@@ -1369,6 +1443,10 @@ async def text_input(m: Message):
             cid = await create(m.bot, owner=uid, secs=secs, **create_data)
         except Exception:
             return await m.answer("Post chiqmadi. Botga post yozish huquqini bering.")
+        if data["kind"] in ("nft", "vote"):
+            warning = await comment_warning(m.bot, data["chat"])
+            if warning:
+                await m.answer(warning)
         return await m.answer(f"Tayyor ✅ Kanalga joylandi (#{cid}).", reply_markup=menu())
 
     if step == "ball":
@@ -1400,6 +1478,19 @@ async def text_input(m: Message):
         await refresh_player_card(m.bot, pid)
         await refresh(m.bot, cid)
         return await m.answer("Ball qo'shildi ✅")
+
+    if step == "sponsor" and invite_link(t):
+        states[uid] = ("sponsor_fwd", (data, invite_link(t)))
+        return await m.answer(ASK_FORWARD)
+
+    if step == "sponsor_fwd":
+        chat_id, link = data
+        ch = await private_channel(m)
+        if not ch or not await is_admin(m.bot, chat_id, uid):
+            return await m.answer("Kanal aniqlanmadi. Botni admin qilib, kanaldan post forward qiling (/cancel).")
+        states.pop(uid)
+        q("INSERT OR REPLACE INTO sponsors VALUES(?,?,?)", chat_id, ch.id, link)
+        return await panel(m, m.bot, chat_id)
 
     if step == "sponsor":
         try:
@@ -1620,7 +1711,7 @@ async def buttons(cq: CallbackQuery):
             return await render_gates_panel(send)
         if sub == "gadd" and has_rank(uid, "orta"):
             states[uid] = ("ap_gate_add", None)
-            return await send("Majburiy kanal @username yuboring:")
+            return await send("Majburiy kanal @username yoki zayavka havolasini (https://t.me/+...) yuboring:")
         if sub == "gtoggle" and has_rank(uid, "orta"):
             cid = int(parts[2])
             q("UPDATE bot_gates SET active=1-active WHERE chat_id=?", cid)
@@ -1705,7 +1796,7 @@ async def buttons(cq: CallbackQuery):
             return await send("Admin emassiz.")
         if parts[0] == "add":
             states[uid] = ("sponsor", chat)
-            return await send("Majburiy kanal @nomini yuboring:")
+            return await send("Majburiy kanal @nomini yoki zayavka havolasini yuboring:")
         if parts[0] == "sub":
             q("UPDATE channels SET need_sub=1-need_sub WHERE id=?", chat)
         if parts[0] == "del":
@@ -1724,6 +1815,7 @@ async def buttons(cq: CallbackQuery):
 async def member_left(event):
     new = event.new_chat_member
     chat, uid = event.chat.id, new.user.id
+    q("DELETE FROM join_requests WHERE chat=? AND user=?", chat, uid)
     gone = new.status in ("left", "kicked") or (new.status == "restricted" and not new.is_member)
     if one("SELECT 1 FROM bot_gates WHERE chat_id=? AND active=1", chat):
         if gone:
@@ -1778,7 +1870,7 @@ async def main():
     await dp.start_polling(
         bot,
         allowed_updates=[
-            "message", "channel_post", "callback_query", "chat_member",
+            "message", "channel_post", "chat_join_request", "callback_query", "chat_member",
             "message_reaction", "message_reaction_count", "pre_checkout_query"
         ]
     )
