@@ -76,11 +76,22 @@ db.execute("CREATE TABLE IF NOT EXISTS threads(chat INTEGER, msg INTEGER, channe
 
 db.execute("CREATE TABLE IF NOT EXISTS join_requests(chat INTEGER, user INTEGER, UNIQUE(chat, user))")
 
+try:
+    db.execute("ALTER TABLE users ADD COLUMN ref_paid INTEGER DEFAULT 0")
+    db.execute("UPDATE users SET ref_paid=300 WHERE ref_claimed=1")  # eski referallar 300 dan berilgan
+    db.commit()
+except sqlite3.OperationalError:
+    pass
+try:
+    db.execute("ALTER TABLE users ADD COLUMN last_seen INTEGER DEFAULT 0")
+except sqlite3.OperationalError:
+    pass
+
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
-REF_BONUS = 300
+REF_BONUS = 500
 SHOP_ITEMS = {
     "bear15": ("15 stars ayiqcha", 3000),
     "stars50": ("50 stars", 13000),
@@ -332,6 +343,8 @@ Narxi:|Цена:|Price:
 Narx o'zgardi, qaytadan tanlang.|Цена изменилась, выберите заново.|The price changed, choose again.
 ✅ Xarid qilindi:|✅ Куплено:|✅ Purchased:
 so'm|сум|UZS
+🟢 24 soatda faol:|🟢 Активны за 24 часа:|🟢 Active in 24h:
+📅 7 kunda faol:|📅 Активны за 7 дней:|📅 Active in 7 days:
 📣 Kanallar:|📣 Каналы:|📣 Channels:
 👥 Userlar:|👥 Пользователи:|👥 Users:
 📂 Sizda faol NFT battle yo'q.|📂 У вас нет активных NFT-батлов.|📂 You have no active NFT battles.
@@ -801,6 +814,13 @@ def gates_markup(missing):
     return Markup(inline_keyboard=rows)
 
 
+def stats_text():
+    now = int(time.time())
+    return (f"👥 Userlar: {count('users')}\n"
+            f"🟢 24 soatda faol: {count('users WHERE last_seen>=?', now - 86400)}\n"
+            f"📅 7 kunda faol: {count('users WHERE last_seen>=?', now - 7 * 86400)}")
+
+
 def register_user(user, ref_id=None):
     uid = user.id
     uname = (user.username or "").lower()
@@ -811,6 +831,7 @@ def register_user(user, ref_id=None):
           uid, user.full_name[:30], uname, valid_ref)
     else:
         q("UPDATE users SET name=?, username=? WHERE id=?", user.full_name[:30], uname, uid)
+    q("UPDATE users SET last_seen=? WHERE id=?", int(time.time()), uid)
 
 
 async def claim_referral_if_ready(bot, uid: int):
@@ -821,7 +842,7 @@ async def claim_referral_if_ready(bot, uid: int):
     if not one("SELECT 1 FROM bot_gates WHERE active=1") or await missing_gates(bot, uid, strict=True):
         return
     ref_id = u["ref"]
-    upd = q("UPDATE users SET ref_claimed=1 WHERE id=? AND ref_claimed=0", uid)
+    upd = q("UPDATE users SET ref_claimed=1, ref_paid=? WHERE id=? AND ref_claimed=0", REF_BONUS, uid)
     if upd.rowcount:
         q("UPDATE users SET balance=balance+?, ref_count=ref_count+1 WHERE id=?", REF_BONUS, ref_id)
         try:
@@ -832,16 +853,16 @@ async def claim_referral_if_ready(bot, uid: int):
 
 
 async def revoke_referral(bot, uid: int):
-    u = one("SELECT ref, ref_claimed, username, name FROM users WHERE id=?", uid)
+    u = one("SELECT ref, ref_claimed, ref_paid, username, name FROM users WHERE id=?", uid)
     if not u or not u["ref"] or not u["ref_claimed"]:
         return
     if not q("UPDATE users SET ref_claimed=0 WHERE id=? AND ref_claimed=1", uid).rowcount:
         return
     # pul sarflab bo'lingan bo'lsa balans minusga tushadi
-    q("UPDATE users SET balance=balance-?, ref_count=MAX(0, ref_count-1) WHERE id=?", REF_BONUS, u["ref"])
+    q("UPDATE users SET balance=balance-?, ref_count=MAX(0, ref_count-1) WHERE id=?", u["ref_paid"], u["ref"])
     try:
         who = f"@{u['username']}" if u["username"] else html.escape(u["name"])
-        await bot.send_message(u["ref"], f"⚠️ Referalingiz ({who}) kanaldan chiqib ketdi. Balansingizdan -{REF_BONUS} so'm qaytarib olindi.")
+        await bot.send_message(u["ref"], f"⚠️ Referalingiz ({who}) kanaldan chiqib ketdi. Balansingizdan -{u['ref_paid']} so'm qaytarib olindi.")
     except Exception:
         pass
 
@@ -987,15 +1008,15 @@ async def join(m: Message, cid):
 
 # ---------------- MENYU ( / buyruqlari ) ----------------
 MENU_CMDS = {"profil": "link", "ref": "ref_menu", "reftop": "ref_top", "dokon": "shop",
-             "promo": "promo_use", "til": "lang_menu", "yordam": "help"}
-CMD_ORDER = ["start", "top5", "top10", "profil", "ref", "reftop", "dokon", "promo", "til", "yordam", "cancel"]
+             "promo": "promo_use", "til": "lang_menu", "yordam": "help", "stat": "stats"}
+CMD_ORDER = ["start", "top5", "top10", "profil", "ref", "reftop", "dokon", "promo", "til", "yordam", "stat", "cancel"]
 CMD_TEXT = {
     "uz": ["Botni ishga tushirish", "Top 5", "Top 10", "Profil va balans", "Referal havolam",
-           "Referal top", "Do'kon", "Promocode kiritish", "Tilni o'zgartirish", "Yordam", "Bekor qilish"],
+           "Referal top", "Do'kon", "Promocode kiritish", "Tilni o'zgartirish", "Yordam", "Statistika", "Bekor qilish"],
     "ru": ["Запустить бота", "Топ 5", "Топ 10", "Профиль и баланс", "Моя реферальная ссылка",
-           "Топ рефералов", "Магазин", "Ввести промокод", "Сменить язык", "Помощь", "Отмена"],
+           "Топ рефералов", "Магазин", "Ввести промокод", "Сменить язык", "Помощь", "Статистика", "Отмена"],
     "en": ["Start the bot", "Top 5", "Top 10", "Profile and balance", "My referral link",
-           "Top referrers", "Shop", "Enter a promo code", "Change language", "Help", "Cancel"],
+           "Top referrers", "Shop", "Enter a promo code", "Change language", "Help", "Statistics", "Cancel"],
 }
 
 
@@ -1687,7 +1708,7 @@ async def buttons(cq: CallbackQuery):
         sub = parts[1]
         if sub == "stats":
             return await send(
-                f"📊 <b>Statistika</b>\n👥 Userlar: {count('users')}\n"
+                f"📊 <b>Statistika</b>\n{stats_text()}\n"
                 f"💎 Faol NFT: {count('contests WHERE active=1 AND kind=\"nft\"')}\n"
                 f"🛒 Buyurtmalar: {count('shop_orders')}\n👮 Adminlar: {count('bot_admins')}",
                 reply_markup=apanel_kb(rank)
@@ -1810,6 +1831,9 @@ async def buttons(cq: CallbackQuery):
     if data == "help":
         return await send(HELP, reply_markup=back())
 
+    if data == "stats":
+        return await send(f"{stats_text()}\n📣 Kanallar: {count('channels')}", reply_markup=back())
+
     ids = [ch["id"] for ch in await my_channels(bot, uid)]
     mine = many(f"SELECT * FROM contests WHERE chat IN ({','.join('?' * len(ids))}) ORDER BY id DESC", *ids) if ids else []
 
@@ -1847,9 +1871,6 @@ async def buttons(cq: CallbackQuery):
     if data == "settings":
         rows = [[b(c["title"], f"panel:{c['id']}")] for c in await my_channels(bot, uid)]
         return await send("Kanalni tanlang:", reply_markup=Markup(inline_keyboard=rows))
-
-    if data == "stats":
-        return await send(f"👥 Userlar: {count('users')}\n📣 Kanallar: {count('channels')}", reply_markup=back())
 
 
 @dp.chat_member()
