@@ -84,6 +84,9 @@ for col, tbl in [
     ("rules TEXT DEFAULT ''", "contests"),
     ("started INTEGER DEFAULT 0", "contests"),
     ("max_players INTEGER DEFAULT 0", "contests"),
+    ("custom_text TEXT DEFAULT ''", "contests"),
+    ("custom_media TEXT DEFAULT ''", "contests"),
+    ("custom_media_type TEXT DEFAULT ''", "contests"),
     ("username TEXT DEFAULT ''", "players"),
     ("post_msg INTEGER DEFAULT 0", "players"),
     ("reactions INTEGER DEFAULT 0", "players"),
@@ -693,6 +696,36 @@ def nft_post(c, pcount):
 def post(cid):
     c = one("SELECT * FROM contests WHERE id=?", cid)
     ps = players(cid)
+    ck = c.keys()
+    custom_text = c["custom_text"] if "custom_text" in ck else ""
+    custom_media = c["custom_media"] if "custom_media" in ck else ""
+    if custom_text or custom_media:
+        if c["kind"] == "random":
+            limit_txt = f"{len(ps)}/{c['max_players']}" if c["max_players"] else str(len(ps))
+            counter = f"\n\n👥 Ishtirokchilar: <b>{limit_txt}</b>"
+            if c["active"]:
+                rows = [[b("✅ Ishtirok etish", url=f"https://t.me/{BOT_NAME}?start=join_{cid}", style="success")]]
+            else:
+                counter += "\n\n🏁 <b>Tugadi</b>"
+                rows = []
+        else:
+            counter = f"\n\n👥 Ishtirokchilar: <b>{len(ps)}</b>"
+            def link(label, action, style):
+                return b(label, url=f"https://t.me/{BOT_NAME}?start={action}_{cid}", style=style)
+            if c["active"]:
+                rows = [
+                    [link("Ishtirok etish", "join", "success")],
+                    [link("Natijalar", "res", "primary"), link("Ball qo'shish", "ball", "primary")],
+                    [link("Sozlamalar", "set", "primary"), link("Tugatish", "end", "danger")],
+                ]
+            else:
+                counter += "\n\n🏁 <b>Tugadi</b>"
+                rows = [[link("Natijalar", "res", "primary")]]
+        base = custom_text.strip()
+        text = (base + counter) if base else counter.lstrip()
+        if custom_media and len(text) > 1020:
+            text = base[:max(0, 1020 - len(counter))].rstrip() + counter
+        return text, Markup(inline_keyboard=rows)
     if c["kind"] in ("nft", "vote"):
         return nft_post(c, len(ps))
     limit_txt = f"{len(ps)}/{c['max_players']}" if c["max_players"] else str(len(ps))
@@ -931,9 +964,13 @@ async def refresh(bot, cid):
     if not c:
         return
     text, kb = post(cid)
+    mtype = c["custom_media_type"] if "custom_media_type" in c.keys() else ""
     try:
-        await bot.edit_message_text(text, chat_id=c["chat"], message_id=c["msg"], reply_markup=kb,
-                                    disable_web_page_preview=True)
+        if mtype:
+            await bot.edit_message_caption(chat_id=c["chat"], message_id=c["msg"], caption=text, reply_markup=kb)
+        else:
+            await bot.edit_message_text(text, chat_id=c["chat"], message_id=c["msg"], reply_markup=kb,
+                                        disable_web_page_preview=True)
     except TelegramRetryAfter as e:
         await asyncio.sleep(e.retry_after)
         await refresh(bot, cid)
@@ -976,13 +1013,25 @@ async def later_player(bot, pid):
     await refresh_player_card(bot, pid)
 
 
-async def create(bot, kind, chat, owner, winners=1, prize="", secs=0, rules="", max_players=0):
+async def create(bot, kind, chat, owner, winners=1, prize="", secs=0, rules="", max_players=0,
+                 custom_text="", custom_media="", custom_media_type=""):
     ends = int(time.time() + secs) if secs else 0
-    cid = q("INSERT INTO contests(kind,chat,owner,winners,prize,ends,rules,started,max_players) VALUES(?,?,?,?,?,?,?,?,?)",
-            kind, chat, owner, winners, prize, ends, rules, int(time.time()), max_players).lastrowid
+    cid = q(
+        "INSERT INTO contests(kind,chat,owner,winners,prize,ends,rules,started,max_players,custom_text,custom_media,custom_media_type) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        kind, chat, owner, winners, prize, ends, rules, int(time.time()), max_players,
+        custom_text, custom_media, custom_media_type
+    ).lastrowid
     text, kb = post(cid)
     try:
-        msg = await bot.send_message(chat, text, reply_markup=kb, disable_web_page_preview=True)
+        if custom_media_type == "photo":
+            msg = await bot.send_photo(chat, custom_media, caption=text, reply_markup=kb)
+        elif custom_media_type == "video":
+            msg = await bot.send_video(chat, custom_media, caption=text, reply_markup=kb)
+        elif custom_media_type == "animation":
+            msg = await bot.send_animation(chat, custom_media, caption=text, reply_markup=kb)
+        else:
+            msg = await bot.send_message(chat, text, reply_markup=kb, disable_web_page_preview=True)
     except Exception:
         q("DELETE FROM contests WHERE id=?", cid)
         raise
@@ -1604,7 +1653,7 @@ def resolve_user(target: str):
     return one("SELECT * FROM users WHERE LOWER(username)=?", uname)
 
 
-@dp.message(F.chat.type == "private", F.text | F.forward_origin)
+@dp.message(F.chat.type == "private", F.text | F.forward_origin | F.photo | F.video | F.animation)
 async def text_input(m: Message):
     uid = m.from_user.id
     if is_banned(uid):
@@ -1950,13 +1999,44 @@ async def text_input(m: Message):
         secs = parse_dhm(t)
         if secs is None:
             return await m.answer("Noto'g'ri format. Masalan: 2:0:0 (2 kun) yoki 0:5:30 yoki 0:0:0")
-        states.pop(uid)
+        states[uid] = ("custom_post", {**data, "secs": secs})
+        return await m.answer(
+            "📝 <b>Endi kanalga joylanadigan postni yuboring</b> (matn, rasm, video yoki GIF).\n"
+            "Post tagida ishtirokchilar soni avtomatik hisoblanadi.\n\n"
+            "Standart post kerak bo'lsa: <b>-</b> yozing."
+        )
+
+    if step == "custom_post":
+        states.pop(uid, None)
         if not await is_admin(m.bot, data["chat"], uid):
             return await m.answer("Siz admin emassiz.")
+        custom_text, custom_media, custom_media_type = "", "", ""
+        if m.photo:
+            custom_media = m.photo[-1].file_id
+            custom_media_type = "photo"
+            custom_text = m.html_text or ""
+        elif m.video:
+            custom_media = m.video.file_id
+            custom_media_type = "video"
+            custom_text = m.html_text or ""
+        elif m.animation:
+            custom_media = m.animation.file_id
+            custom_media_type = "animation"
+            custom_text = m.html_text or ""
+        elif t and t != "-":
+            custom_text = m.html_text or html.escape(t)
         try:
             create_data = {k: v for k, v in data.items() if k != "prizes"}
-            cid = await create(m.bot, owner=uid, secs=secs, **create_data)
-        except Exception:
+            cid = await create(
+                m.bot,
+                owner=uid,
+                custom_text=custom_text,
+                custom_media=custom_media,
+                custom_media_type=custom_media_type,
+                **create_data
+            )
+        except Exception as e:
+            print("Post joylashda xato:", e)
             return await m.answer("Post chiqmadi. Botga post yozish huquqini bering.")
         if data["kind"] in ("nft", "vote"):
             warning = await comment_warning(m.bot, data["chat"])
