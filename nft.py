@@ -11,7 +11,7 @@ from aiogram.exceptions import TelegramRetryAfter
 from aiogram.filters import Command, CommandStart, CommandObject
 from aiogram.types import (
     BufferedInputFile, Message, CallbackQuery,
-    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery, ChatJoinRequest, BotCommand, BotCommandScopeChat,
+    MessageReactionUpdated, MessageReactionCountUpdated, PreCheckoutQuery, LabeledPrice, ChatJoinRequest, BotCommand, BotCommandScopeChat,
     InlineKeyboardButton as Btn, InlineKeyboardMarkup as Markup
 )
 
@@ -135,6 +135,8 @@ try:
 except sqlite3.OperationalError:
     pass
 db.execute("CREATE TABLE IF NOT EXISTS known_chats(id INTEGER PRIMARY KEY, title TEXT DEFAULT '', chat_type TEXT DEFAULT '')")
+db.execute("CREATE TABLE IF NOT EXISTS star_donations(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, created INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS money_donations(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, amount INTEGER, created INTEGER)")
 
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
@@ -282,7 +284,7 @@ def menu(uid: int | None = None):
         [b("💎 NFT battle yaratish", "new:nft", style="primary"), b("📂 Mening NFT battlelarim", "my:nft", style="primary")],
         [b("🙋 Battle yaratish", "new:vote", style="primary"), b("📋 Mening ovoz battlelarim", "my:vote", style="primary")],
         [b("➕ Konkurs yaratish", "new:random", style="primary"), b("🔮 Mening konkurslarim", "my:random", style="primary")],
-        [b("🔗 Referal", "ref_menu", style="success"), b("🏆 Ref Top", "ref_top", style="success")],
+        [b("🔗 Referal", "ref_menu", style="success"), b("🏆 Toplar", "tops_menu", style="success")],
         [b("🏪 Do'kon", "shop", style="success"), b("🎟 Promocode", "promo_use", style="success")],
         [b("👤 Profil / Balans", "link", style="primary"), b("⚙️ Sozlamalar", "settings", style="primary")],
         [b("🏁 NFT battleni tugatish", "endnft", style="danger"), b("📊 Statistika", "stats", style="primary")],
@@ -302,6 +304,7 @@ def apanel_kb(rank: str):
         [b("🏆 Top 5", "ap:top:5", style="primary"), b("🥇 Top 10", "ap:top:10", style="primary")],
         [b("👥 Referal Top", "ap:reftop", style="success"), b("🏷 Chegirma", "ap:disc", style="success")],
         [b("🎟 Promo yaratish", "ap:promo_new", style="success"), b("🔍 Kim kimni chaqirdi", "ap:ref_list:0", style="primary")],
+        [b("⭐ Stars hisobot", "ap:stars_stats", style="primary")],
     ]
     if lvl >= 2:
         rows.append([b("🚪 Kirish kanallari", "ap:gates", style="primary"), b("📋 Faol konkurslar", "ap:contests", style="primary")])
@@ -770,6 +773,46 @@ def ref_list_view(page: int = 0, per_page: int = 20):
     kb_rows.append([b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="primary")])
     kb_rows.append([b("⬅️ Admin Panel", "apanel_open")])
     return "\n".join(lines), Markup(inline_keyboard=kb_rows)
+
+
+def stars_top_text(limit: int = 10, title: str = "Top 10 Yigilgan Starslar") -> str:
+    total_all = one("SELECT COALESCE(SUM(amount), 0) AS s FROM star_donations")["s"]
+    rows = many(
+        """SELECT d.user_id, SUM(d.amount) AS total, u.username, u.name
+           FROM star_donations d
+           LEFT JOIN users u ON u.id = d.user_id
+           GROUP BY d.user_id
+           ORDER BY total DESC, d.user_id ASC
+           LIMIT ?""",
+        limit
+    )
+    if not rows:
+        return f"⭐ <b>{title}</b>\nJami yig'ilgan: <b>{total_all} Stars</b>\n\nHali stars yuborilmagan."
+    lines = [f"⭐ <b>{title}</b>", f"Jami yig'ilgan: <b>{total_all} Stars</b>\n"]
+    for i, r in enumerate(rows, 1):
+        who = fmt_user_short(r["user_id"], r["username"], r["name"])
+        lines.append(f"{medal(i)} {who} — <b>{r['total']} Stars</b>")
+    return "\n".join(lines)
+
+
+def money_top_text(limit: int = 10) -> str:
+    total_all = one("SELECT COALESCE(SUM(amount), 0) AS s FROM money_donations")["s"]
+    rows = many(
+        """SELECT d.user_id, SUM(d.amount) AS total, u.username, u.name
+           FROM money_donations d
+           LEFT JOIN users u ON u.id = d.user_id
+           GROUP BY d.user_id
+           ORDER BY total DESC, d.user_id ASC
+           LIMIT ?""",
+        limit
+    )
+    if not rows:
+        return f"💰 <b>Top {limit} Yigilgan Pullar</b>\nJami yig'ilgan: <b>{total_all} so'm</b>\n\nHali pul yuborilmagan."
+    lines = [f"💰 <b>Top {limit} Yigilgan Pullar</b>", f"Jami yig'ilgan: <b>{total_all} so'm</b>\n"]
+    for i, r in enumerate(rows, 1):
+        who = fmt_user_short(r["user_id"], r["username"], r["name"])
+        lines.append(f"{medal(i)} {who} — <b>{r['total']} so'm</b>")
+    return "\n".join(lines)
 
 
 async def top_text(limit: int, cid: int | None = None) -> str:
@@ -1399,6 +1442,32 @@ async def on_pre_checkout(pre: PreCheckoutQuery):
     await pre.answer(ok=True)
 
 
+@dp.message(F.successful_payment)
+async def on_successful_payment(m: Message):
+    sp = m.successful_payment
+    if not sp or not (sp.invoice_payload or "").startswith("dstar:"):
+        return
+    uid = m.from_user.id
+    amount = int(sp.total_amount)
+    q("INSERT INTO star_donations(user_id, amount, created) VALUES(?,?,?)", uid, amount, int(time.time()))
+    await m.answer(f"✅ Rahmat! <b>{amount} Stars</b> muvaffaqiyatli qabul qilindi!", reply_markup=menu(uid))
+    target = one("SELECT id FROM users WHERE LOWER(username)='vmzhs'")
+    if target:
+        uname = await fetch_username(m.bot, uid)
+        sender_lbl = f"@{uname}" if uname else html.escape(m.from_user.full_name[:30])
+        total_all = one("SELECT COALESCE(SUM(amount), 0) AS s FROM star_donations")["s"]
+        try:
+            await m.bot.send_message(
+                target["id"],
+                f"⭐ <b>Yangi Stars yordam!</b>\n\n"
+                f"👤 Kimdan: {sender_lbl} (TG-ID: <code>{uid}</code>)\n"
+                f"⭐ Miqdor: <b>{amount} Stars</b>\n"
+                f"📊 Jami yig'ilgan: <b>{total_all} Stars</b>"
+            )
+        except Exception as e:
+            print("Vmzhs ga stars xabari yuborilmadi:", e)
+
+
 async def admin_contest(m, args):
     if not args or not args[0].isdigit():
         await m.answer("Masalan: /top 5")
@@ -1529,6 +1598,17 @@ async def text_input(m: Message):
             b("❌ Yo'q", "donate_no", style="danger"),
         ]])
         return await m.answer(f"Aniq <b>{amount} so'm</b> ni bot uchun berasizmi?", reply_markup=kb)
+
+    if step == "donate_stars_amt":
+        if not t.isdigit() or not 1 <= int(t) <= 10000:
+            return await m.answer("1 dan 10000 gacha son kiriting (masalan: 15, 50, 100). Bekor qilish: /cancel")
+        amount = int(t)
+        states.pop(uid, None)
+        kb = Markup(inline_keyboard=[[
+            b("✅ Ha, aniq", f"dstar_pay:{amount}", style="success"),
+            b("❌ Yo'q", "dstar_no", style="danger"),
+        ]])
+        return await m.answer(f"Aniq <b>{amount} Stars</b> ni prosta tak berasizmi?", reply_markup=kb)
 
     if step == "ap_ref_who" and has_rank(uid, "kichik"):
         states.pop(uid, None)
@@ -1959,8 +2039,23 @@ async def buttons(cq: CallbackQuery):
         )
         return await send(text, reply_markup=back([b("🏆 Ref Top", "ref_top")]), disable_web_page_preview=True)
 
+    if data == "tops_menu":
+        kb = Markup(inline_keyboard=[
+            [b("👥 Referal top", "ref_top", style="success")],
+            [b("⭐ Yigilgan starslar top", "stars_top", style="primary")],
+            [b("💰 Yigilgan pullar top", "money_top", style="primary")],
+            [b(BACK, "back")],
+        ])
+        return await send("🏆 <b>Qaysi topni ko'rmoqchisiz?</b>", reply_markup=kb)
+
     if data == "ref_top":
-        return await send(ref_top_text(10), reply_markup=back())
+        return await send(ref_top_text(10), reply_markup=back([b("⬅️ Toplar", "tops_menu", style="primary")]))
+
+    if data == "stars_top":
+        return await send(stars_top_text(10), reply_markup=back([b("⬅️ Toplar", "tops_menu", style="primary")]))
+
+    if data == "money_top":
+        return await send(money_top_text(10), reply_markup=back([b("⬅️ Toplar", "tops_menu", style="primary")]))
 
     if data == "promo_use":
         states[uid] = ("promo_use", None)
@@ -1976,6 +2071,7 @@ async def buttons(cq: CallbackQuery):
             btn_style = "success" if disc else ("primary" if idx % 2 == 0 else "primary")
             rows.append([b(txt, f"buy:{code}", style=btn_style)])
         rows.append([b("💸 Kerakmas pullar", "donate_start", style="danger")])
+        rows.append([b("⭐ Kerakmas starslar", "dstar_start", style="primary")])
         rows.append([b(BACK, "back")])
         return await send(f"🏪 <b>Do'kon</b>\n💰 Balansingiz: <b>{bal} so'm</b>", reply_markup=Markup(inline_keyboard=rows))
 
@@ -2014,6 +2110,7 @@ async def buttons(cq: CallbackQuery):
         if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", amount, uid, amount).rowcount:
             return await send("❌ Balansingizda yetarli pul yo'q.", reply_markup=back())
         q("UPDATE users SET balance=balance+? WHERE id=?", amount, target["id"])
+        q("INSERT INTO money_donations(user_id, amount, created) VALUES(?,?,?)", uid, amount, int(time.time()))
         target_now = one("SELECT balance FROM users WHERE id=?", target["id"])
         sender_uname = await fetch_username(bot, uid)
         sender_lbl = f"@{sender_uname}" if sender_uname else html.escape(cq.from_user.full_name[:30])
@@ -2028,6 +2125,39 @@ async def buttons(cq: CallbackQuery):
         except Exception as e:
             print("Vmzhs ga donate xabari yuborilmadi:", e)
         return await send(f"✅ Rahmat! <b>{amount} so'm</b> bot uchun muvaffaqiyatli qabul qilindi.", reply_markup=menu(uid))
+
+    if data == "dstar_start":
+        kb = Markup(inline_keyboard=[[
+            b("✅ Ha", "dstar_yes", style="success"),
+            b("❌ Yo'q", "dstar_no", style="danger"),
+        ]])
+        return await send("⭐ <b>Kerakmas starslar</b>\n\nAniq kerak emas stars prosta tak berasizmi?", reply_markup=kb)
+
+    if data == "dstar_no":
+        return await send("❌ Rad etildi / bekor qilindi.", reply_markup=back())
+
+    if data == "dstar_yes":
+        states[uid] = ("donate_stars_amt", None)
+        return await send("⭐ Nechta Telegram Stars bermoqchisiz? (masalan: 15, 50, 100)\nBekor qilish: /cancel")
+
+    if data.startswith("dstar_pay:"):
+        try:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            return
+        raw_amt = data.split(":", 1)[1]
+        if not raw_amt.isdigit() or not 1 <= int(raw_amt) <= 10000:
+            return await send("❌ Noto'g'ri miqdor.", reply_markup=back())
+        amount = int(raw_amt)
+        await bot.send_invoice(
+            chat_id=uid,
+            title=f"⭐ {amount} Stars",
+            description="Bot uchun kerakmas starslar",
+            payload=f"dstar:{uid}:{amount}",
+            currency="XTR",
+            prices=[LabeledPrice(label=f"{amount} Stars", amount=amount)],
+        )
+        return
 
     if data.startswith(("buy:", "buyok:")):
         parts = data.split(":")
@@ -2198,6 +2328,8 @@ async def buttons(cq: CallbackQuery):
             return await send("Yuboring: <code>@username +1000</code> yoki <code>@username -500</code>")
         if sub == "reftop" and has_rank(uid, "kichik"):
             return await send(ref_top_text(10), reply_markup=apanel_kb(rank))
+        if sub == "stars_stats" and has_rank(uid, "kichik"):
+            return await send(stars_top_text(30, title="Yigilgan Starslar hisoboti"), reply_markup=apanel_kb(rank))
         if sub == "ref_list" and has_rank(uid, "kichik"):
             page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
             txt, kb = ref_list_view(page)
