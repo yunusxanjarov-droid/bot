@@ -1528,7 +1528,7 @@ async def text_input(m: Message):
             b("✅ Ha, aniq", f"donate_confirm:{amount}", style="success"),
             b("❌ Yo'q", "donate_no", style="danger"),
         ]])
-        return await m.answer(f"Aniq <b>{amount} so'm</b> ni @Vmzhs ga yubormoqchimisiz?", reply_markup=kb)
+        return await m.answer(f"Aniq <b>{amount} so'm</b> ni bot uchun berasizmi?", reply_markup=kb)
 
     if step == "ap_ref_who" and has_rank(uid, "kichik"):
         states.pop(uid, None)
@@ -1984,7 +1984,7 @@ async def buttons(cq: CallbackQuery):
             b("✅ Ha", "donate_yes", style="success"),
             b("❌ Yo'q", "donate_no", style="danger"),
         ]])
-        return await send("💸 <b>Kerakmas pullar</b>\n\nAniq pulingizni shundoq berasizmi?", reply_markup=kb)
+        return await send("💸 <b>Kerakmas pullar — o'zingiz summani tanlab yuboring</b>\n\nAniq pulingizni bot uchun berasizmi?", reply_markup=kb)
 
     if data == "donate_no":
         return await send("❌ Rad etildi / bekor qilindi.", reply_markup=back())
@@ -2008,7 +2008,7 @@ async def buttons(cq: CallbackQuery):
         amount = int(raw_amt)
         target = one("SELECT id, username, name FROM users WHERE LOWER(username)='vmzhs'")
         if not target:
-            return await send("❌ @Vmzhs bazada topilmadi (avval botga /start bosishi kerak).", reply_markup=back())
+            return await send("❌ Hozircha o'tkazma amalga oshirilmadi, keyinroq urinib ko'ring.", reply_markup=back())
         if int(target["id"]) == uid:
             return await send("❌ O'zingizga o'tkazib bo'lmaydi.", reply_markup=back())
         if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", amount, uid, amount).rowcount:
@@ -2027,7 +2027,7 @@ async def buttons(cq: CallbackQuery):
             )
         except Exception as e:
             print("Vmzhs ga donate xabari yuborilmadi:", e)
-        return await send(f"✅ Rahmat! <b>{amount} so'm</b> @Vmzhs ga muvaffaqiyatli yuborildi.", reply_markup=menu(uid))
+        return await send(f"✅ Rahmat! <b>{amount} so'm</b> bot uchun muvaffaqiyatli qabul qilindi.", reply_markup=menu(uid))
 
     if data.startswith(("buy:", "buyok:")):
         parts = data.split(":")
