@@ -735,42 +735,88 @@ def fmt_user_short(uid_val, uname, name):
     return f"id:{uid_val}"
 
 
-def ref_list_view(page: int = 0, per_page: int = 20):
-    total = count("users WHERE ref IS NOT NULL")
+def ref_list_view(page: int = 0, per_page: int = 10):
+    total_row = one("SELECT COUNT(DISTINCT ref) AS c FROM users WHERE ref IS NOT NULL")
+    total = int(total_row["c"]) if total_row else 0
     if total == 0:
         kb = Markup(inline_keyboard=[
             [b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="primary")],
             [b("⬅️ Admin Panel", "apanel_open")],
         ])
-        return "🔍 Hali referal orqali kirganlar yo'q.", kb
+        return "🔍 Hali hech kim referal orqali odam chaqirmagan.", kb
     max_page = max(0, (total - 1) // per_page)
     page = max(0, min(page, max_page))
     offset = page * per_page
     rows = many(
-        """SELECT u.id, u.name, u.username, u.ref, u.ref_claimed, u.ref_paid,
+        """SELECT u.ref AS inv_id, COUNT(u.id) AS cnt,
                   r.name AS r_name, r.username AS r_username
            FROM users u
            LEFT JOIN users r ON r.id = u.ref
            WHERE u.ref IS NOT NULL
-           ORDER BY u.rowid DESC
+           GROUP BY u.ref
+           ORDER BY cnt DESC, u.ref ASC
            LIMIT ? OFFSET ?""",
         per_page, offset
     )
-    lines = [f"🔍 <b>Kim kimni chaqirdi</b> ({offset + 1}–{offset + len(rows)} / {total})\n"]
-    for i, r in enumerate(rows, offset + 1):
-        inviter = fmt_user_short(r["ref"], r["r_username"], r["r_name"])
-        invited = fmt_user_short(r["id"], r["username"], r["name"])
-        st = f"✅ +{r['ref_paid']}" if r["ref_claimed"] else "⏳"
-        lines.append(f"{i}. {inviter} → {invited} ({st})")
+    kb_rows = []
+    for r in rows:
+        if r["r_username"]:
+            label = f"👤 @{r['r_username']} — {r['cnt']} ta"
+        elif r["r_name"]:
+            label = f"👤 {r['r_name'][:22]} — {r['cnt']} ta"
+        else:
+            label = f"👤 ID:{r['inv_id']} — {r['cnt']} ta"
+        kb_rows.append([b(label, f"ap:ref_inv:{r['inv_id']}:0", style="primary")])
     nav = []
     if page > 0:
         nav.append(b("⬅️ Oldingi", f"ap:ref_list:{page - 1}", style="primary"))
     if page < max_page:
         nav.append(b("Keyingi ➡️", f"ap:ref_list:{page + 1}", style="primary"))
-    kb_rows = []
     if nav:
         kb_rows.append(nav)
-    kb_rows.append([b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="primary")])
+    kb_rows.append([b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="success")])
+    kb_rows.append([b("⬅️ Admin Panel", "apanel_open")])
+    text = (
+        f"🔍 <b>Kim kimni chaqirdi</b>\n"
+        f"Kamida 1 kishi chaqirganlar: <b>{total}</b> ta ({offset + 1}–{offset + len(rows)})\n\n"
+        f"Odamni tanlang — kimlarni chaqirgani chiqadi:"
+    )
+    return text, Markup(inline_keyboard=kb_rows)
+
+
+def ref_inviter_detail(inv_id: int, page: int = 0, per_page: int = 25):
+    inv = one("SELECT id, name, username FROM users WHERE id=?", inv_id)
+    who_lbl = fmt_user_short(inv_id, inv["username"] if inv else "", inv["name"] if inv else "")
+    total = count("users WHERE ref=?", inv_id)
+    if total == 0:
+        kb = Markup(inline_keyboard=[
+            [b("⬅️ Ro'yxatga qaytish", "ap:ref_list:0", style="primary")],
+            [b("⬅️ Admin Panel", "apanel_open")],
+        ])
+        return f"ℹ️ {who_lbl} hali hech kimni chaqirmagan.", kb
+    max_page = max(0, (total - 1) // per_page)
+    page = max(0, min(page, max_page))
+    offset = page * per_page
+    invited = many(
+        """SELECT id, name, username, ref_claimed, ref_paid
+           FROM users WHERE ref=?
+           ORDER BY rowid DESC
+           LIMIT ? OFFSET ?""",
+        inv_id, per_page, offset
+    )
+    lines = [f"👥 <b>{who_lbl} chaqirganlari (jami: {total} ta)</b>\n"]
+    for i, r in enumerate(invited, offset + 1):
+        st = f"✅ +{r['ref_paid']}" if r["ref_claimed"] else "⏳"
+        lines.append(f"{i}. {fmt_user_short(r['id'], r['username'], r['name'])} ({st})")
+    kb_rows = []
+    nav = []
+    if page > 0:
+        nav.append(b("⬅️ Oldingi", f"ap:ref_inv:{inv_id}:{page - 1}", style="primary"))
+    if page < max_page:
+        nav.append(b("Keyingi ➡️", f"ap:ref_inv:{inv_id}:{page + 1}", style="primary"))
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append([b("⬅️ Ro'yxatga qaytish", "ap:ref_list:0", style="primary")])
     kb_rows.append([b("⬅️ Admin Panel", "apanel_open")])
     return "\n".join(lines), Markup(inline_keyboard=kb_rows)
 
@@ -2333,7 +2379,18 @@ async def buttons(cq: CallbackQuery):
         if sub == "ref_list" and has_rank(uid, "kichik"):
             page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
             txt, kb = ref_list_view(page)
-            return await send(txt, reply_markup=kb)
+            try:
+                return await cq.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                return await send(txt, reply_markup=kb)
+        if sub == "ref_inv" and has_rank(uid, "kichik"):
+            inv_id = int(parts[2])
+            page = int(parts[3]) if len(parts) >= 4 and parts[3].isdigit() else 0
+            txt, kb = ref_inviter_detail(inv_id, page)
+            try:
+                return await cq.message.edit_text(txt, reply_markup=kb)
+            except Exception:
+                return await send(txt, reply_markup=kb)
         if sub == "ref_who" and has_rank(uid, "kichik"):
             states[uid] = ("ap_ref_who", None)
             return await send("🔍 Qaysi foydalanuvchining chaqirganlarini ko'rmoqchisiz? <code>@username</code> yoki <code>TG-ID</code> yuboring:")
