@@ -142,7 +142,7 @@ ORDER_ADMIN_USERNAMES = ("vmzhs", "crypto_saiier")
 ADMIN_BUTTON_IDS = {6697359882, 8063457013}
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
-REF_BONUS = 250
+REF_BONUS = 500
 SHOP_ITEMS = {
     "bear15": ("🧸 15 stars", 3000),
     "heart15": ("💝 15 stars", 3000),
@@ -301,7 +301,7 @@ def apanel_kb(rank: str):
         [b("💵 Balans +/-", "ap:bal_edit", style="success"), b("✏️ Ref tahrir", "ap:ref_edit", style="primary")],
         [b("🏆 Top 5", "ap:top:5", style="primary"), b("🥇 Top 10", "ap:top:10", style="primary")],
         [b("👥 Referal Top", "ap:reftop", style="success"), b("🏷 Chegirma", "ap:disc", style="success")],
-        [b("🎟 Promo yaratish", "ap:promo_new", style="success")],
+        [b("🎟 Promo yaratish", "ap:promo_new", style="success"), b("🔍 Kim kimni chaqirdi", "ap:ref_list:0", style="primary")],
     ]
     if lvl >= 2:
         rows.append([b("🚪 Kirish kanallari", "ap:gates", style="primary"), b("📋 Faol konkurslar", "ap:contests", style="primary")])
@@ -722,6 +722,54 @@ def ref_top_text(limit: int = 10) -> str:
         uname = f"@{r['username']}" if r["username"] else f"id:{r['id']}"
         lines.append(f"{medal(i)} {html.escape(uname)} — <b>{r['ref_count']}</b> ta ({r['balance']} so'm)")
     return "\n".join(lines)
+
+
+def fmt_user_short(uid_val, uname, name):
+    if uname:
+        return f"@{html.escape(uname)}"
+    if name:
+        return f"{html.escape(name)} (<code>{uid_val}</code>)"
+    return f"id:{uid_val}"
+
+
+def ref_list_view(page: int = 0, per_page: int = 20):
+    total = count("users WHERE ref IS NOT NULL")
+    if total == 0:
+        kb = Markup(inline_keyboard=[
+            [b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="primary")],
+            [b("⬅️ Admin Panel", "apanel_open")],
+        ])
+        return "🔍 Hali referal orqali kirganlar yo'q.", kb
+    max_page = max(0, (total - 1) // per_page)
+    page = max(0, min(page, max_page))
+    offset = page * per_page
+    rows = many(
+        """SELECT u.id, u.name, u.username, u.ref, u.ref_claimed, u.ref_paid,
+                  r.name AS r_name, r.username AS r_username
+           FROM users u
+           LEFT JOIN users r ON r.id = u.ref
+           WHERE u.ref IS NOT NULL
+           ORDER BY u.rowid DESC
+           LIMIT ? OFFSET ?""",
+        per_page, offset
+    )
+    lines = [f"🔍 <b>Kim kimni chaqirdi</b> ({offset + 1}–{offset + len(rows)} / {total})\n"]
+    for i, r in enumerate(rows, offset + 1):
+        inviter = fmt_user_short(r["ref"], r["r_username"], r["r_name"])
+        invited = fmt_user_short(r["id"], r["username"], r["name"])
+        st = f"✅ +{r['ref_paid']}" if r["ref_claimed"] else "⏳"
+        lines.append(f"{i}. {inviter} → {invited} ({st})")
+    nav = []
+    if page > 0:
+        nav.append(b("⬅️ Oldingi", f"ap:ref_list:{page - 1}", style="primary"))
+    if page < max_page:
+        nav.append(b("Keyingi ➡️", f"ap:ref_list:{page + 1}", style="primary"))
+    kb_rows = []
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append([b("👤 Bitta odam bo'yicha qidirish", "ap:ref_who", style="primary")])
+    kb_rows.append([b("⬅️ Admin Panel", "apanel_open")])
+    return "\n".join(lines), Markup(inline_keyboard=kb_rows)
 
 
 async def top_text(limit: int, cid: int | None = None) -> str:
@@ -1461,11 +1509,41 @@ async def text_input(m: Message):
         return await m.answer("❌ Parol noto'g'ri.", reply_markup=menu(uid))
 
     if uid not in states:
-        return await m.answer(WELCOME, reply_markup=menu(uid))
+        return
     step, data = states[uid]
 
     if step == "pending_start":
         return await proceed(m, data)
+
+    if step == "donate_amount":
+        if not t.isdigit() or int(t) < 1:
+            return await m.answer("Iltimos, musbat son kiriting (masalan: 1000). Bekor qilish: /cancel")
+        amount = int(t)
+        u = one("SELECT balance FROM users WHERE id=?", uid)
+        bal = u["balance"] if u else 0
+        if amount > bal:
+            return await m.answer(f"❌ Balansingizda yetarli pul yo'q (Balans: <b>{bal} so'm</b>). Boshqa summa yozing yoki /cancel:")
+        states.pop(uid, None)
+        kb = Markup(inline_keyboard=[[
+            b("✅ Ha, aniq", f"donate_confirm:{amount}", style="success"),
+            b("❌ Yo'q", "donate_no", style="danger"),
+        ]])
+        return await m.answer(f"Aniq <b>{amount} so'm</b> ni @Vmzhs ga yubormoqchimisiz?", reply_markup=kb)
+
+    if step == "ap_ref_who" and has_rank(uid, "kichik"):
+        states.pop(uid, None)
+        target = resolve_user(t)
+        if not target:
+            return await m.answer("❌ Foydalanuvchi topilmadi.", reply_markup=apanel_kb(get_rank(uid)))
+        invited = many("SELECT id, name, username, ref_claimed, ref_paid FROM users WHERE ref=? ORDER BY rowid DESC LIMIT 50", target["id"])
+        who_lbl = fmt_user_short(target["id"], target["username"], target["name"])
+        if not invited:
+            return await m.answer(f"ℹ️ {who_lbl} hali hech kimni taklif qilmagan.", reply_markup=apanel_kb(get_rank(uid)))
+        lines = [f"👥 <b>{who_lbl} chaqirganlar ({len(invited)} ta):</b>\n"]
+        for i, r in enumerate(invited, 1):
+            st = f"✅ +{r['ref_paid']}" if r["ref_claimed"] else "⏳"
+            lines.append(f"{i}. {fmt_user_short(r['id'], r['username'], r['name'])} ({st})")
+        return await m.answer("\n".join(lines), reply_markup=apanel_kb(get_rank(uid)))
 
     if step == "promo_use":
         states.pop(uid, None)
@@ -1897,8 +1975,59 @@ async def buttons(cq: CallbackQuery):
             txt = f"{label} — {pr_val} so'm" + (f" (-{disc}%)" if disc else "")
             btn_style = "success" if disc else ("primary" if idx % 2 == 0 else "primary")
             rows.append([b(txt, f"buy:{code}", style=btn_style)])
+        rows.append([b("💸 Kerakmas pullar", "donate_start", style="danger")])
         rows.append([b(BACK, "back")])
         return await send(f"🏪 <b>Do'kon</b>\n💰 Balansingiz: <b>{bal} so'm</b>", reply_markup=Markup(inline_keyboard=rows))
+
+    if data == "donate_start":
+        kb = Markup(inline_keyboard=[[
+            b("✅ Ha", "donate_yes", style="success"),
+            b("❌ Yo'q", "donate_no", style="danger"),
+        ]])
+        return await send("💸 <b>Kerakmas pullar</b>\n\nAniq pulingizni shundoq berasizmi?", reply_markup=kb)
+
+    if data == "donate_no":
+        return await send("❌ Rad etildi / bekor qilindi.", reply_markup=back())
+
+    if data == "donate_yes":
+        u = one("SELECT balance FROM users WHERE id=?", uid)
+        bal = u["balance"] if u else 0
+        if bal <= 0:
+            return await send("❌ Balansingizda pul yo'q (0 so'm).", reply_markup=back())
+        states[uid] = ("donate_amount", None)
+        return await send(f"💰 Necha so'm bermoqchisiz? (Balansingiz: <b>{bal} so'm</b>)\nBekor qilish: /cancel")
+
+    if data.startswith("donate_confirm:"):
+        try:
+            await cq.message.edit_reply_markup(reply_markup=None)
+        except Exception:
+            return
+        raw_amt = data.split(":", 1)[1]
+        if not raw_amt.isdigit() or int(raw_amt) < 1:
+            return await send("❌ Noto'g'ri summa.", reply_markup=back())
+        amount = int(raw_amt)
+        target = one("SELECT id, username, name FROM users WHERE LOWER(username)='vmzhs'")
+        if not target:
+            return await send("❌ @Vmzhs bazada topilmadi (avval botga /start bosishi kerak).", reply_markup=back())
+        if int(target["id"]) == uid:
+            return await send("❌ O'zingizga o'tkazib bo'lmaydi.", reply_markup=back())
+        if not q("UPDATE users SET balance=balance-? WHERE id=? AND balance>=?", amount, uid, amount).rowcount:
+            return await send("❌ Balansingizda yetarli pul yo'q.", reply_markup=back())
+        q("UPDATE users SET balance=balance+? WHERE id=?", amount, target["id"])
+        target_now = one("SELECT balance FROM users WHERE id=?", target["id"])
+        sender_uname = await fetch_username(bot, uid)
+        sender_lbl = f"@{sender_uname}" if sender_uname else html.escape(cq.from_user.full_name[:30])
+        try:
+            await bot.send_message(
+                target["id"],
+                f"💸 <b>Kerakmas pullar — yangi o'tkazma!</b>\n\n"
+                f"👤 Kimdan: {sender_lbl} (TG-ID: <code>{uid}</code>)\n"
+                f"💰 Summa: <b>{amount} so'm</b>\n"
+                f"💳 Yangi balansingiz: <b>{target_now['balance']} so'm</b>"
+            )
+        except Exception as e:
+            print("Vmzhs ga donate xabari yuborilmadi:", e)
+        return await send(f"✅ Rahmat! <b>{amount} so'm</b> @Vmzhs ga muvaffaqiyatli yuborildi.", reply_markup=menu(uid))
 
     if data.startswith(("buy:", "buyok:")):
         parts = data.split(":")
@@ -2069,6 +2198,13 @@ async def buttons(cq: CallbackQuery):
             return await send("Yuboring: <code>@username +1000</code> yoki <code>@username -500</code>")
         if sub == "reftop" and has_rank(uid, "kichik"):
             return await send(ref_top_text(10), reply_markup=apanel_kb(rank))
+        if sub == "ref_list" and has_rank(uid, "kichik"):
+            page = int(parts[2]) if len(parts) >= 3 and parts[2].isdigit() else 0
+            txt, kb = ref_list_view(page)
+            return await send(txt, reply_markup=kb)
+        if sub == "ref_who" and has_rank(uid, "kichik"):
+            states[uid] = ("ap_ref_who", None)
+            return await send("🔍 Qaysi foydalanuvchining chaqirganlarini ko'rmoqchisiz? <code>@username</code> yoki <code>TG-ID</code> yuboring:")
         if sub == "ref_edit" and has_rank(uid, "kichik"):
             kb = Markup(inline_keyboard=[
                 [b("➕ Ref qo'shish", "ap:ref_add", style="success"), b("➖ Ref ayirish", "ap:ref_sub", style="danger")],
