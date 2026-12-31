@@ -147,7 +147,7 @@ ORDER_ADMIN_USERNAMES = ("vmzhs", "crypto_saiier")
 ADMIN_BUTTON_IDS = {6697359882, 8063457013}
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
-REF_BONUS = 500
+REF_BONUS = 250
 SHOP_ITEMS = {
     "bear15": ("🧸 15 stars", 3000),
     "heart15": ("💝 15 stars", 3000),
