@@ -1347,7 +1347,14 @@ async def join(m: Message, cid):
 
     if c["kind"] in ("nft", "vote"):
         try:
-            pmsg = await m.bot.send_message(c["chat"], participant_card_text(p), reply_markup=participant_kb(p))
+            try:
+                pmsg = await m.bot.send_message(
+                    c["chat"], participant_card_text(p),
+                    reply_markup=participant_kb(p),
+                    reply_to_message_id=c["msg"] if c["msg"] else None
+                )
+            except Exception:
+                pmsg = await m.bot.send_message(c["chat"], participant_card_text(p), reply_markup=participant_kb(p))
             q("UPDATE players SET post_msg=? WHERE id=?", pmsg.message_id, pid)
         except Exception as e:
             print("Ishtirokchi posti chiqmadi:", e)
@@ -2112,11 +2119,18 @@ async def vote(cq: CallbackQuery):
         return await cq.answer(("Obuna bo'ling: kanal" + sponsor_text(c["chat"]))[:190], show_alert=True)
     if not one("SELECT 1 FROM verified WHERE user=?", cq.from_user.id):
         return await cq.answer(url=f"https://t.me/{BOT_NAME}?start=cap")
+    who = f"@{p['username']}" if p["username"] else p["name"]
     try:
         q("INSERT INTO votes VALUES(?,?,?)", c["id"], cq.from_user.id, p["id"])
     except sqlite3.IntegrityError:
-        return await cq.answer("Siz allaqachon ovoz bergansiz.", show_alert=True)
-    await cq.answer("Ovoz qabul qilindi ❤️")
+        prev = one(
+            "SELECT pl.username, pl.name FROM votes v JOIN players pl ON pl.id=v.player WHERE v.contest=? AND v.voter=?",
+            c["id"], cq.from_user.id
+        )
+        if prev:
+            who = f"@{prev['username']}" if prev["username"] else prev["name"]
+        return await cq.answer(f"Siz {who} shu odamga ovoz bergansiz."[:190], show_alert=True)
+    await cq.answer(f"Siz {who} ga ovoz berdingiz ❤️"[:190], show_alert=True)
     await later_player(cq.bot, p["id"])
     await later(cq.bot, c["id"])
 
