@@ -144,10 +144,12 @@ db.execute("CREATE TABLE IF NOT EXISTS money_donations(id INTEGER PRIMARY KEY AU
 ADMIN_PASS = "2008238431"
 OWNER_IDS = {int(x) for x in os.getenv("OWNER_IDS", "").split(",") if x.strip().isdigit()}
 ORDER_ADMIN_USERNAMES = ("vmzhs", "crypto_saiier")
-ADMIN_BUTTON_IDS = {6697359882, 8063457013}
+ADMIN_BUTTON_IDS = {6697359882, 8063457013, 8831181907}
+db.execute("INSERT OR IGNORE INTO bot_admins(user_id,rank,added_by) VALUES(?,?,?)", (8831181907, "kotta", 0))
+db.commit()
 RANK_LEVEL = {"kichik": 1, "orta": 2, "kotta": 3, "owner": 4}
 
-REF_BONUS = 250
+REF_BONUS = 500
 SHOP_ITEMS = {
     "bear15": ("🧸 15 stars", 3000),
     "heart15": ("💝 15 stars", 3000),
@@ -307,7 +309,7 @@ def apanel_kb(rank: str):
         [b("🏆 Top 5", "ap:top:5", style="primary"), b("🥇 Top 10", "ap:top:10", style="primary")],
         [b("👥 Referal Top", "ap:reftop", style="success"), b("🏷 Chegirma", "ap:disc", style="success")],
         [b("🎟 Promo yaratish", "ap:promo_new", style="success"), b("🔍 Kim kimni chaqirdi", "ap:ref_list:0", style="primary")],
-        [b("⭐ Stars hisobot", "ap:stars_stats", style="primary")],
+        [b("⭐ Stars hisobot", "ap:stars_stats", style="primary"), b("🎟 Promo hisobot", "ap:promo_list", style="primary")],
     ]
     if lvl >= 2:
         rows.append([b("🚪 Kirish kanallari", "ap:gates", style="primary"), b("📋 Faol konkurslar", "ap:contests", style="primary")])
@@ -2511,6 +2513,68 @@ async def buttons(cq: CallbackQuery):
             code, pct = parts[2], int(parts[3])
             states[uid] = ("ap_disc_dur", {"code": code, "pct": pct})
             return await send("Chegirma muddatini kiriting (<code>kun:soat:minut</code>, 0:0:0 = cheksiz):")
+        if sub == "promo_list" and has_rank(uid, "kichik"):
+            promos = many("SELECT code, item, max_uses, used_count FROM promocodes ORDER BY rowid DESC")
+            if not promos:
+                return await send("🎟 Hali promocode yaratilmagan.", reply_markup=apanel_kb(rank))
+            kb_rows = []
+            for pr in promos:
+                left = max(0, int(pr["max_uses"]) - int(pr["used_count"]))
+                lbl = f"🎟 {pr['code']} ({pr['used_count']}/{pr['max_uses']} — qoldi: {left})"
+                kb_rows.append([b(lbl, f"ap:promo_info:{pr['code']}", style="primary" if left > 0 else "danger")])
+            kb_rows.append([b("⬅️ Admin Panel", "apanel_open")])
+            txt = f"🎟 <b>Promocodlar hisoboti ({len(promos)} ta)</b>\n\nQaysi kodni kimlar kiritganini ko'rish uchun ustiga bosing:"
+            try:
+                return await cq.message.edit_text(txt, reply_markup=Markup(inline_keyboard=kb_rows))
+            except Exception:
+                return await send(txt, reply_markup=Markup(inline_keyboard=kb_rows))
+        if sub == "promo_info" and has_rank(uid, "kichik"):
+            code = data.split(":", 2)[2]
+            pr = one("SELECT code, item, max_uses, used_count FROM promocodes WHERE code=?", code)
+            if not pr:
+                return await send("❌ Promocode topilmadi.", reply_markup=apanel_kb(rank))
+            left = max(0, int(pr["max_uses"]) - int(pr["used_count"]))
+            uses = many(
+                """SELECT pu.user_id, u.username, u.name
+                   FROM promo_uses pu
+                   LEFT JOIN users u ON u.id = pu.user_id
+                   WHERE pu.code=?
+                   ORDER BY pu.rowid DESC""",
+                code
+            )
+            lines = [
+                f"🎟 <b>Promocode: {html.escape(pr['code'])}</b>",
+                f"🎁 Sovg'a: <b>{html.escape(pr['item'])}</b>",
+                f"📊 Ishlatilgan: <b>{pr['used_count']} / {pr['max_uses']}</b>",
+                f"⏳ Qolgan: <b>{left} ta</b>\n",
+            ]
+            if uses:
+                lines.append("<b>Kimlar kiritgan:</b>")
+                for i, r in enumerate(uses, 1):
+                    lines.append(f"{i}. {fmt_user_short(r['user_id'], r['username'], r['name'])}")
+            else:
+                lines.append("Hali hech kim kiritmagan.")
+            kb = Markup(inline_keyboard=[
+                [b("🗑 Promokodni o'chirish", f"ap:promo_del:{pr['code']}", style="danger")],
+                [b("⬅️ Promokodlar", "ap:promo_list", style="primary")],
+                [b("⬅️ Admin Panel", "apanel_open")],
+            ])
+            try:
+                return await cq.message.edit_text("\n".join(lines), reply_markup=kb)
+            except Exception:
+                return await send("\n".join(lines), reply_markup=kb)
+        if sub == "promo_del" and has_rank(uid, "kichik"):
+            code = data.split(":", 2)[2]
+            q("DELETE FROM promo_uses WHERE code=?", code)
+            q("DELETE FROM promocodes WHERE code=?", code)
+            kb = Markup(inline_keyboard=[
+                [b("⬅️ Promokodlar", "ap:promo_list", style="primary")],
+                [b("⬅️ Admin Panel", "apanel_open")],
+            ])
+            try:
+                return await cq.message.edit_text(f"🗑 <b>{html.escape(code)}</b> promocode o'chirildi.", reply_markup=kb)
+            except Exception:
+                return await send(f"🗑 <b>{html.escape(code)}</b> promocode o'chirildi.", reply_markup=kb)
         if sub == "promo_new" and has_rank(uid, "kichik"):
             items_list = list(SHOP_ITEMS.items())
             rows = [[b("💵 So'm berish", "ap:promo_som", style="success")]]
